@@ -124,7 +124,15 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 	defer cancel()
 
 	start := time.Now()
-	tokens, gen := b.session.Generate(genCtx, prompt, req.maxTokens, req.sampling)
+	// On the CPU a Session reuses the previous turn's KV for a shared prompt
+	// prefix. On a GPU, Model.Generate runs on the resident runner, which
+	// keeps its KV on the device and reuses the prefix itself; a Session's
+	// host-side cache would take the generation off the GPU.
+	generate := b.mdl.Generate
+	if b.session != nil {
+		generate = b.session.Generate
+	}
+	tokens, gen := generate(genCtx, prompt, req.maxTokens, req.sampling)
 
 	stream := b.tok.NewStream()
 	stops := newStopMatcher(req.stops)

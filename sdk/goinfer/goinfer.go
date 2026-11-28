@@ -15,8 +15,18 @@
 // controls, media) is refused with an error wrapping errors.ErrUnsupported, as
 // are embeddings, rerank, decisions and speech.
 //
-// It runs on goinfer's CPU backend. GOINFER_BACKEND names another of
-// goinfer's backends; one not compiled into the binary falls back to the CPU.
+// It runs on goinfer's CPU backend by default. Built with -tags cuda it can
+// run on goinfer's native CUDA backend, which needs only the NVIDIA driver.
+// Two environment variables choose:
+//
+//   - GOINFER_BACKEND: "cpu" (the default), "cuda", or "auto". A named GPU
+//     backend that can't take the model fails the load rather than falling
+//     back to the CPU; "auto" may choose the CPU.
+//   - GOINFER_QUANT: goinfer's weight format ("" for f32, "int8", "int8int8",
+//     "int4"); see goinfer's decoder.Options.Quant.
+//   - GOINFER_KV_PRECISION: the GPU KV cache's precision ("" or "auto", "f32",
+//     "f16", "i8"); see goinfer's decoder.Options.KVPrecision. goinfer's
+//     default on CUDA is f16, which is lossy: "f32" is bit-exact.
 package goinfer
 
 import (
@@ -55,8 +65,8 @@ type Backend struct {
 	stopIDs  []int
 	window   int
 	engine   string
-	mu       sync.Mutex // one generation at a time: a Session backs one sequence
-	session  *decoder.Session
+	mu       sync.Mutex       // one generation at a time
+	session  *decoder.Session // CPU only: prefix reuse across turns; nil on a GPU
 	closeErr error
 	closed   bool
 }
@@ -111,11 +121,26 @@ func load(cfg model.Config) (*Backend, error) {
 		engine = "cpu"
 	}
 
-	// DirectLoad builds the weights in memory rather than writing a
-	// transcoded sidecar file beside the model.
-	mdl, err := decoder.Load(path, decoder.Options{Backend: engine, DirectLoad: true})
+	opts := decoder.Options{
+		Backend: engine,
+		Quant:   os.Getenv("GOINFER_QUANT"),
+
+		// "" is goinfer's default: an f16 KV cache on CUDA where its
+		// kernels cover the family, f32 elsewhere.
+		KVPrecision: os.Getenv("GOINFER_KV_PRECISION"),
+
+		// Build the weights in memory rather than writing a transcoded
+		// sidecar file beside the model.
+		DirectLoad: true,
+
+		// A named GPU backend that can't take the model is an error, not
+		// a quiet fall back to the CPU. "auto" may still choose the CPU.
+		RequireBackend: engine != "cpu" && engine != "auto",
+	}
+
+	mdl, err := decoder.Load(path, opts)
 	if err != nil {
-		return nil, fmt.Errorf("goinfer: load: %w", err)
+		return nil, fmt.Errorf("goinfer: load: backend %q: %w", engine, err)
 	}
 
 	window := cfg.ContextWindow()
@@ -124,14 +149,16 @@ func load(cfg model.Config) (*Backend, error) {
 	}
 
 	b := Backend{
-		cfg:     cfg,
-		mdl:     mdl,
-		tok:     tok,
-		tmpl:    tmpl,
-		addBOS:  meta["tokenizer.ggml.add_bos_token"] == "true",
-		window:  window,
-		engine:  mdl.EffectiveBackend(),
-		session: mdl.NewSession(window),
+		cfg:    cfg,
+		mdl:    mdl,
+		tok:    tok,
+		tmpl:   tmpl,
+		addBOS: meta["tokenizer.ggml.add_bos_token"] == "true",
+		window: window,
+		engine: mdl.EffectiveBackend(),
+	}
+	if b.engine == "cpu" {
+		b.session = mdl.NewSession(window)
 	}
 
 	b.bosText = b.tokenText(meta, "tokenizer.ggml.bos_token_id")
