@@ -1,0 +1,276 @@
+// Package goinfer is a kronk.Backend that runs models on goinfer, a pure-Go
+// inference engine (github.com/townsendmerino/goinfer), instead of llama.cpp.
+//
+//	krn, err := kronk.NewWithBackend(ctx, goinfer.Load,
+//		model.WithModelFiles([]string{"/models/qwen2.5-0.5b-instruct-q8_0.gguf"}),
+//	)
+//
+// It serves text chat (streaming and not) and tokenize for a single GGUF
+// model. The prompt is rendered with kronk's own Jinja engine from the model's
+// chat template (or Config.JinjaFile), exactly as the llama.cpp backend
+// renders it. Sampling honours temperature, top_k, top_p, min_p, seed,
+// max_tokens, stop, repeat_penalty, repeat_last_n, presence_penalty and
+// frequency_penalty. A request using anything else that changes the output
+// (tools, response_format, grammar, logprobs, logit_bias, n > 1, reasoning
+// controls, media) is refused with an error wrapping errors.ErrUnsupported, as
+// are embeddings, rerank, decisions and speech.
+//
+// It runs on goinfer's CPU backend. GOINFER_BACKEND names another of
+// goinfer's backends; one not compiled into the binary falls back to the CPU.
+package goinfer
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strconv"
+	"strings"
+	"sync"
+
+	"github.com/ardanlabs/jinja"
+	"github.com/ardanlabs/kronk/sdk/kronk"
+	"github.com/ardanlabs/kronk/sdk/kronk/gguf"
+	"github.com/ardanlabs/kronk/sdk/kronk/model"
+	"github.com/townsendmerino/goinfer/chat"
+	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/tokenizer"
+)
+
+// defaultContextWindow is the context window when the configuration sets
+// none, matching the llama.cpp backend's default.
+const defaultContextWindow = 8192
+
+// Backend is a model loaded on goinfer.
+type Backend struct {
+	cfg      model.Config
+	info     model.ModelInfo
+	mdl      *decoder.Model
+	tok      *tokenizer.Tokenizer
+	tmpl     *jinja.Template
+	addBOS   bool
+	bosText  string
+	eosText  string
+	stopIDs  []int
+	window   int
+	engine   string
+	mu       sync.Mutex // one generation at a time: a Session backs one sequence
+	session  *decoder.Session
+	closeErr error
+	closed   bool
+}
+
+var _ kronk.Backend = (*Backend)(nil)
+
+// Load is a kronk.BackendLoader: it loads cfg.ModelFiles[0], a GGUF file.
+func Load(ctx context.Context, cfg model.Config) (kronk.Backend, error) {
+	b, err := load(cfg)
+	if err != nil {
+		return nil, err
+	}
+
+	return b, nil
+}
+
+func load(cfg model.Config) (*Backend, error) {
+	if len(cfg.ModelFiles) != 1 {
+		return nil, fmt.Errorf("goinfer: load: want one model file, got %d: %w", len(cfg.ModelFiles), errors.ErrUnsupported)
+	}
+	if cfg.ProjFile != "" {
+		return nil, fmt.Errorf("goinfer: load: projector files: %w", errors.ErrUnsupported)
+	}
+
+	path := cfg.ModelFiles[0]
+
+	header, err := gguf.ReadHeaderBytes(path)
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: read gguf header: %w", err)
+	}
+	meta, err := gguf.ParseMetadata(header)
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: parse gguf metadata: %w", err)
+	}
+
+	script, err := templateScript(cfg, meta)
+	if err != nil {
+		return nil, err
+	}
+	tmpl, err := jinja.Compile(script)
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: compile chat template: %w", err)
+	}
+
+	tok, err := tokenizer.LoadGGUF(path)
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: tokenizer: %w", err)
+	}
+
+	engine := os.Getenv("GOINFER_BACKEND")
+	if engine == "" {
+		engine = "cpu"
+	}
+
+	// DirectLoad builds the weights in memory rather than writing a
+	// transcoded sidecar file beside the model.
+	mdl, err := decoder.Load(path, decoder.Options{Backend: engine, DirectLoad: true})
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: %w", err)
+	}
+
+	window := cfg.ContextWindow()
+	if window <= 0 {
+		window = defaultContextWindow
+	}
+
+	b := Backend{
+		cfg:     cfg,
+		mdl:     mdl,
+		tok:     tok,
+		tmpl:    tmpl,
+		addBOS:  meta["tokenizer.ggml.add_bos_token"] == "true",
+		window:  window,
+		engine:  mdl.EffectiveBackend(),
+		session: mdl.NewSession(window),
+	}
+
+	b.bosText = b.tokenText(meta, "tokenizer.ggml.bos_token_id")
+	b.eosText = b.tokenText(meta, "tokenizer.ggml.eos_token_id")
+	b.stopIDs = stopIDs(tok, script, meta)
+
+	b.info = model.ModelInfo{
+		ID:           strings.TrimSuffix(filepath.Base(path), filepath.Ext(path)),
+		Desc:         meta["general.name"],
+		Architecture: meta["general.architecture"],
+		Quantization: gguf.FileTypeName(atoi(meta["general.file_type"])),
+		Metadata:     meta,
+		Template:     model.Template{FileName: cfg.JinjaFile, Script: script},
+	}
+	if fi, err := os.Stat(path); err == nil {
+		b.info.Size = uint64(fi.Size())
+	}
+
+	return &b, nil
+}
+
+// templateScript is Config.JinjaFile when set, else the model's own template,
+// the order the llama.cpp backend uses.
+func templateScript(cfg model.Config, meta map[string]string) (string, error) {
+	if cfg.JinjaFile != "" {
+		data, err := os.ReadFile(cfg.JinjaFile)
+		if err != nil {
+			return "", fmt.Errorf("goinfer: load: jinja file: %w", err)
+		}
+		return string(data), nil
+	}
+
+	script := meta["tokenizer.chat_template"]
+	if script == "" {
+		return "", fmt.Errorf("goinfer: load: the model has no chat template and no jinja file is set")
+	}
+
+	return script, nil
+}
+
+// stopIDs is the token ids that end a turn: the model's end-of-sequence and
+// end-of-turn ids, and its chat family's turn-end markers.
+func stopIDs(tok *tokenizer.Tokenizer, script string, meta map[string]string) []int {
+	seen := map[int]bool{}
+	var ids []int
+	add := func(id int) {
+		if id >= 0 && !seen[id] {
+			seen[id] = true
+			ids = append(ids, id)
+		}
+	}
+
+	for _, key := range []string{"tokenizer.ggml.eos_token_id", "tokenizer.ggml.eot_token_id", "tokenizer.ggml.eom_token_id"} {
+		if v, ok := meta[key]; ok {
+			add(int(atoi(v)))
+		}
+	}
+
+	if t, err := chat.Detect(chat.Meta{ChatTemplate: script, HasToken: func(s string) bool { _, ok := tok.TokenID(s); return ok }}); err == nil {
+		for _, id := range t.StopIDs(tok) {
+			add(id)
+		}
+	}
+
+	return ids
+}
+
+func (b *Backend) tokenText(meta map[string]string, key string) string {
+	v, ok := meta[key]
+	if !ok {
+		return ""
+	}
+
+	return string(b.tok.TokenText(int(atoi(v))))
+}
+
+func atoi(s string) int64 {
+	n, _ := strconv.ParseInt(s, 10, 64)
+	return n
+}
+
+// =============================================================================
+
+// Config returns the configuration the model was loaded with.
+func (b *Backend) Config() model.Config { return b.cfg }
+
+// ModelInfo describes the loaded model.
+func (b *Backend) ModelInfo() model.ModelInfo { return b.info }
+
+// InputCapabilities reports text chat only.
+func (b *Backend) InputCapabilities() model.InputCapabilities {
+	return model.InputCapabilities{Available: true, Chat: true}
+}
+
+// SystemInfo reports the engine in use.
+func (b *Backend) SystemInfo() map[string]string {
+	return map[string]string{"engine": "goinfer", "goinfer_backend": b.engine}
+}
+
+// IMCSessions returns nil: this backend has no IMC cache.
+func (b *Backend) IMCSessions() []model.IMCSessionDetail { return nil }
+
+// IMCSystemCaches returns nil: this backend has no IMC cache.
+func (b *Backend) IMCSystemCaches() []model.IMCSystemCacheDetail { return nil }
+
+// BatchEngineSnapshot reports no batch engine.
+func (b *Backend) BatchEngineSnapshot() (model.BatchEngineSnapshot, bool) {
+	return model.BatchEngineSnapshot{}, false
+}
+
+// Embeddings isn't supported.
+func (b *Backend) Embeddings(ctx context.Context, d model.D) (model.EmbedReponse, error) {
+	return model.EmbedReponse{}, fmt.Errorf("goinfer: embeddings: %w", errors.ErrUnsupported)
+}
+
+// Rerank isn't supported.
+func (b *Backend) Rerank(ctx context.Context, d model.D) (model.RerankResponse, error) {
+	return model.RerankResponse{}, fmt.Errorf("goinfer: rerank: %w", errors.ErrUnsupported)
+}
+
+// Decision isn't supported.
+func (b *Backend) Decision(ctx context.Context, req model.DecisionRequest) (model.DecisionResponse, error) {
+	return model.DecisionResponse{}, fmt.Errorf("goinfer: decision: %w", errors.ErrUnsupported)
+}
+
+// Speech isn't supported.
+func (b *Backend) Speech(ctx context.Context, req model.SpeechRequest) (model.SpeechResponse, error) {
+	return model.SpeechResponse{}, fmt.Errorf("goinfer: speech: %w", errors.ErrUnsupported)
+}
+
+// Unload releases the model. Generations in flight end with an error.
+func (b *Backend) Unload(ctx context.Context) error {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+
+	if !b.closed {
+		b.closed = true
+		b.closeErr = b.mdl.Close()
+	}
+
+	return b.closeErr
+}
