@@ -26,7 +26,7 @@ func (krn *Kronk) Embeddings(ctx context.Context, d model.D) (model.EmbedReponse
 		return model.EmbedReponse{}, fmt.Errorf("embeddings: model doesn't support embedding")
 	}
 
-	f := func(m *model.Model) (model.EmbedReponse, error) {
+	f := func(m Backend) (model.EmbedReponse, error) {
 		return m.Embeddings(ctx, d)
 	}
 

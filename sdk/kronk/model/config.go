@@ -881,6 +881,14 @@ func verifyConfiguredArtifact(ctx context.Context, cfg Config, log applog.Logger
 	return nil
 }
 
+// AdmissionDefaults fills the settings Kronk's admission uses, QueueDepth and
+// AdmissionTimeout, with their defaults when they are unset. Loading a model
+// applies it; Kronk applies it again to the configuration any backend reports,
+// so a backend that isn't llama.cpp needn't know these defaults.
+func AdmissionDefaults(cfg Config) Config {
+	return adjustAdmissionTimeout(adjustQueueDepth(cfg))
+}
+
 func adjustQueueDepth(cfg Config) Config {
 	if cfg.QueueDepth() == 0 {
 		cfg.PtrQueueDepth = new(DefaultQueueDepth)

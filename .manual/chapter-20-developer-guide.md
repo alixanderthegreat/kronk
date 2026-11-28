@@ -471,6 +471,28 @@ HTTP handlers. Changes to compatibility need native/model-backed evidence, concu
 isolation tests, and a benchmark. Some llama.cpp failures assert instead of returning
 an error, so retrying a failed native decode is not a safe compatibility probe.
 
+#### 20.5.6 The backend seam
+
+`Kronk` owns admission, streaming, and shutdown; the model it runs requests on is a
+`kronk.Backend` (`sdk/kronk/backend.go`). The default backend is `*model.Model`, which
+runs llama.cpp through yzma: `New` and `NewWithContext` load it and are unchanged.
+`NewWithBackend(ctx, loader, opts...)` runs `Kronk` on another engine. It doesn't
+require `Init` and doesn't auto-tune, since both exist for llama.cpp.
+
+The seam sits at the `Model` level, not at yzma's: IMC, the batch engine,
+speculation, and multimodal processing belong to the llama.cpp backend and are not
+part of the interface. A backend that can't serve a request type returns an error
+wrapping `errors.ErrUnsupported`, which `Kronk` passes through unchanged; one with no
+IMC caches or batch engine returns nil or false. `Kronk` applies
+`model.AdmissionDefaults` to every backend's reported `Config`, so admission behaves
+the same whichever backend loaded. A backend may report its own devices by
+implementing `SystemInfo() map[string]string`; otherwise `SystemInfo` reports
+llama.cpp's, or nothing when llama.cpp isn't loaded.
+
+Changes to the interface must keep `*model.Model` satisfying it
+(`TestModelModelIsABackend`), and `sdk/kronk/backend_test.go` must keep passing
+without llama.cpp's libraries.
+
 ### 20.6 Core Inference Invariants
 
 #### 20.6.1 IMC sessions, slots, and external storage

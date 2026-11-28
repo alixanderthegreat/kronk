@@ -24,7 +24,7 @@ func (krn *Kronk) Chat(ctx context.Context, d model.D) (model.ChatResponse, erro
 		return model.ChatResponse{}, fmt.Errorf("chat: %w", err)
 	}
 
-	f := func(m *model.Model) (model.ChatResponse, error) {
+	f := func(m Backend) (model.ChatResponse, error) {
 		return m.Chat(ctx, d)
 	}
 
@@ -42,7 +42,7 @@ func (krn *Kronk) ChatStreaming(ctx context.Context, d model.D) (<-chan model.Ch
 		return nil, fmt.Errorf("chat-streaming: %w", err)
 	}
 
-	f := func(m *model.Model) (<-chan model.ChatResponse, error) {
+	f := func(m Backend) (<-chan model.ChatResponse, error) {
 		return m.ChatStreaming(ctx, d)
 	}
 

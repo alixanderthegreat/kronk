@@ -22,7 +22,7 @@ import (
 // overhead (role markers, separators, generation prompt). This reflects the
 // actual number of tokens that would be fed to the model.
 func (krn *Kronk) Tokenize(ctx context.Context, d model.D) (model.TokenizeResponse, error) {
-	f := func(m *model.Model) (model.TokenizeResponse, error) {
+	f := func(m Backend) (model.TokenizeResponse, error) {
 		return m.Tokenize(ctx, d)
 	}
 
