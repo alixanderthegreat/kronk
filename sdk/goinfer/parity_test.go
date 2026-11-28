@@ -78,6 +78,9 @@ func greedy(messages []model.D, extra model.D) model.D {
 		"messages":    messages,
 		"temperature": 0,
 		"max_tokens":  48,
+		// The goinfer backend always renders a reasoning model's template
+		// in non-thinking mode; the llama.cpp backend is asked to match.
+		"enable_thinking": false,
 	}
 	for k, v := range extra {
 		d[k] = v

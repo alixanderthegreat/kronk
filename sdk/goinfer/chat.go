@@ -242,6 +242,12 @@ func (b *Backend) renderPrompt(d model.D) (string, error) {
 		r["add_generation_prompt"] = true
 	}
 
+	// This backend doesn't separate reasoning from the answer, and a request
+	// asking for thinking is refused (parseRequest), so a reasoning model's
+	// template is always told to answer directly rather than left to its own
+	// default, which differs between templates.
+	r["enable_thinking"] = false
+
 	// When the tokenizer adds BOS itself, an empty bos_token keeps the
 	// template from adding a second one.
 	if _, ok := r["bos_token"]; !ok {
