@@ -97,16 +97,13 @@ func TestParseRequest_unsupportedKeysAreRefused(t *testing.T) {
 	// Each of these changes what the model must do. Ignoring one would
 	// return an answer to a different request, so each is refused by name.
 	unsupported := map[string]any{
-		"tools":            []any{model.D{"type": "function"}},
-		"tool_choice":      "auto",
-		"response_format":  model.D{"type": "json_object"},
-		"grammar":          "root ::= \"x\"",
-		"logprobs":         true,
-		"top_logprobs":     2,
-		"logit_bias":       model.D{"1": 5},
-		"n":                2,
-		"enable_thinking":  true,
-		"reasoning_effort": "high",
+		"tool_choice":     "required", // forcing a call takes a grammar
+		"response_format": model.D{"type": "json_object"},
+		"grammar":         "root ::= \"x\"",
+		"logprobs":        true,
+		"top_logprobs":    2,
+		"logit_bias":      model.D{"1": 5},
+		"n":               2,
 	}
 
 	for key, val := range unsupported {
@@ -117,6 +114,27 @@ func TestParseRequest_unsupportedKeysAreRefused(t *testing.T) {
 				t.Errorf("parseRequest with %q: got %v, want errors.ErrUnsupported", key, err)
 			}
 		})
+	}
+}
+
+func TestParseRequest_toolsAndThinkingPass(t *testing.T) {
+	tools := []model.D{{"type": "function", "function": model.D{"name": "f"}}}
+	for _, d := range []model.D{
+		{"tools": tools},
+		{"tools": tools, "tool_choice": "auto"},
+		{"tools": tools, "tool_choice": "none"},
+		{"enable_thinking": true, "reasoning_effort": "high"},
+	} {
+		d["messages"] = userMessage("hi")
+		if _, err := parseRequest(d, 2048); err != nil {
+			t.Errorf("parseRequest(%v): %v", d, err)
+		}
+	}
+
+	named := model.D{"messages": userMessage("hi"), "tools": tools,
+		"tool_choice": model.D{"type": "function", "function": model.D{"name": "f"}}}
+	if _, err := parseRequest(named, 2048); !errors.Is(err, errors.ErrUnsupported) {
+		t.Errorf("a tool_choice naming a function: got %v, want errors.ErrUnsupported", err)
 	}
 }
 

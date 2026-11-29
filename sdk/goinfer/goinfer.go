@@ -6,14 +6,18 @@
 //	)
 //
 // It serves text chat (streaming and not) and tokenize for a single GGUF
-// model. The prompt is rendered with kronk's own Jinja engine from the model's
-// chat template (or Config.JinjaFile), exactly as the llama.cpp backend
-// renders it. Sampling honours temperature, top_k, top_p, min_p, seed,
-// max_tokens, stop, repeat_penalty, repeat_last_n, presence_penalty and
-// frequency_penalty. A request using anything else that changes the output
-// (tools, response_format, grammar, logprobs, logit_bias, n > 1, reasoning
-// controls, media) is refused with an error wrapping errors.ErrUnsupported, as
-// are embeddings, rerank, decisions and speech.
+// model. The request is prepared and the prompt rendered with kronk's own
+// Jinja engine from the model's chat template (or Config.JinjaFile), as the
+// llama.cpp backend does both, and the output goes through the same parser
+// for the model's family, which splits reasoning (enable_thinking,
+// reasoning_effort) from the answer and parses tool calls (tools, with
+// tool_choice auto or none). Sampling honours temperature, top_k, top_p,
+// min_p, seed, max_tokens, stop, repeat_penalty, repeat_last_n,
+// presence_penalty and frequency_penalty. A request using anything else that
+// changes the output (response_format, grammar, a forced tool_choice,
+// logprobs, logit_bias, n > 1, media) is refused with an error wrapping
+// errors.ErrUnsupported, as are embeddings, rerank, decisions and speech. A
+// configured vision projector is not loaded.
 //
 // Importing the package registers it with kronk as the backend "goinfer", so
 // a model whose configuration sets backend: goinfer loads on it in a program
@@ -81,6 +85,7 @@ type Backend struct {
 	mdl      *decoder.Model
 	tok      *tokenizer.Tokenizer
 	tmpl     *jinja.Template
+	parser   model.Parser // splits reasoning, answer and tool calls; nil treats all output as answer
 	addBOS   bool
 	bosText  string
 	eosText  string
@@ -124,9 +129,9 @@ func load(cfg model.Config) (*Backend, error) {
 	if len(cfg.ModelFiles) != 1 {
 		return nil, fmt.Errorf("goinfer: load: want one model file, got %d: %w", len(cfg.ModelFiles), errors.ErrUnsupported)
 	}
-	if cfg.ProjFile != "" {
-		return nil, fmt.Errorf("goinfer: load: projector files: %w", errors.ErrUnsupported)
-	}
+	// A vision projector isn't loaded: the model serves text, and a request
+	// carrying media is refused (parseRequest).
+	cfg.ProjFile = ""
 
 	path := cfg.ModelFiles[0]
 
@@ -214,6 +219,12 @@ func load(cfg model.Config) (*Backend, error) {
 			return nil, fmt.Errorf("goinfer: load: GOINFER_MTP: %w", err)
 		}
 	}
+
+	b.parser = model.SelectParser(model.Fingerprint{
+		ChatTemplate: script,
+		Architecture: meta["general.architecture"],
+		ModelName:    meta["general.name"],
+	})
 
 	b.bosText = b.tokenText(meta, "tokenizer.ggml.bos_token_id")
 	b.eosText = b.tokenText(meta, "tokenizer.ggml.eos_token_id")

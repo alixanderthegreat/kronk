@@ -23,16 +23,12 @@ type request struct {
 // answer a different request, so a request that uses one is refused with
 // errors.ErrUnsupported rather than having the key ignored.
 var refusedKeys = []string{
-	"tools",
-	"tool_choice",
 	"response_format",
 	"grammar",
 	"logprobs",
 	"top_logprobs",
 	"logit_bias",
 	"n",
-	"enable_thinking",
-	"reasoning_effort",
 	"dry_multiplier",
 	"xtc_probability",
 	"adaptive_p_target",
@@ -46,6 +42,19 @@ func parseRequest(d model.D, contextWindow int) (request, error) {
 		if val, ok := d[key]; ok && asksForSomething(val) {
 			return request{}, fmt.Errorf("goinfer: %q: %w", key, errors.ErrUnsupported)
 		}
+	}
+
+	// Forcing a tool call takes the llama.cpp backend's grammar, which this
+	// one doesn't have; "auto" and "none" need nothing more than the
+	// template and the output parser.
+	switch choice := d["tool_choice"].(type) {
+	case nil:
+	case string:
+		if choice == "required" {
+			return request{}, fmt.Errorf("goinfer: tool_choice %q: %w", choice, errors.ErrUnsupported)
+		}
+	default:
+		return request{}, fmt.Errorf("goinfer: tool_choice naming a function: %w", errors.ErrUnsupported)
 	}
 
 	if msgs, ok := d["messages"].([]model.D); ok {

@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strings"
 	"time"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
@@ -62,6 +61,11 @@ func (b *Backend) ChatStreaming(ctx context.Context, d model.D) (<-chan model.Ch
 }
 
 func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan model.ChatResponse, error) {
+	d, err := model.PrepareTextDocument(d, b.cfg.ChatTemplateKwargs)
+	if err != nil {
+		return nil, err
+	}
+
 	req, err := parseRequest(d, b.window)
 	if err != nil {
 		return nil, err
@@ -84,26 +88,32 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	req.maxTokens = min(req.maxTokens, b.window-len(ids))
 	req.sampling.StopIDs = b.stopIDs
 
+	id := "chatcmpl-" + uuid.New().String()
+	out := model.NewChatOutput(b.parser, d, prompt, id, model.ObjectChatText, b.responseModelID(), streaming)
+
 	ch := make(chan model.ChatResponse, streamBuffer)
-	go b.generate(ctx, req, ids, streaming, ch)
+	go b.generate(ctx, req, out, id, ids, ch)
 
 	return ch, nil
 }
 
-func (b *Backend) generate(ctx context.Context, req request, prompt []int, streaming bool, ch chan<- model.ChatResponse) {
+// generate decodes the reply to prompt and sends it as out shapes it: the
+// family's parser splits reasoning, answer and tool calls.
+func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutput, id string, prompt []int, ch chan<- model.ChatResponse) {
 	defer close(ch)
 
-	id := "chatcmpl-" + uuid.New().String()
 	modelID := b.responseModelID()
 	object := model.ObjectChatText
 
-	send := func(resp model.ChatResponse) bool {
-		select {
-		case ch <- resp:
-			return true
-		case <-ctx.Done():
-			return false
+	send := func(resps ...model.ChatResponse) bool {
+		for _, resp := range resps {
+			select {
+			case ch <- resp:
+			case <-ctx.Done():
+				return false
+			}
 		}
+		return true
 	}
 
 	fail := func(err error, u model.Usage) {
@@ -142,7 +152,6 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 	stops := newStopMatcher(req.stops)
 
 	var (
-		content    strings.Builder
 		generated  int
 		firstToken time.Duration
 		stopped    bool
@@ -152,11 +161,7 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 		if text == "" {
 			return true
 		}
-		content.WriteString(text)
-		if !streaming {
-			return true
-		}
-		return send(delta(id, object, modelID, text))
+		return send(out.Write(text)...)
 	}
 
 	for tok := range tokens {
@@ -205,26 +210,21 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 		return
 	}
 
-	finish := model.FinishReasonStop
-	if !stopped && generated >= req.maxTokens {
+	// "" is a natural end: stop, or tool_calls when the model called tools.
+	var finish string
+	switch {
+	case stopped:
+		finish = model.FinishReasonStop
+	case generated >= req.maxTokens:
 		finish = model.FinishReasonLength
 	}
 
-	final := finalResponse(id, object, modelID, content.String(), finish, !streaming, usage)
-	if !send(final) {
+	final, err := out.Finish(ctx, b.cfg.Log, finish, req.includeUsage, usage)
+	if !send(final...) {
 		return
 	}
-
-	if streaming && req.includeUsage {
-		send(model.ChatResponse{
-			ID:                final.ID,
-			Object:            final.Object,
-			Created:           final.Created,
-			Model:             final.Model,
-			SystemFingerprint: final.SystemFingerprint,
-			Choices:           []model.Choice{},
-			Usage:             &usage,
-		})
+	if err != nil {
+		fail(err, usage)
 	}
 }
 
@@ -263,11 +263,13 @@ func (b *Backend) renderPrompt(d model.D) (string, error) {
 		r["add_generation_prompt"] = true
 	}
 
-	// This backend doesn't separate reasoning from the answer, and a request
-	// asking for thinking is refused (parseRequest), so a reasoning model's
-	// template is always told to answer directly rather than left to its own
-	// default, which differs between templates.
-	r["enable_thinking"] = false
+	// Thinking is resolved as the llama.cpp backend resolves it: the request
+	// (or its chat_template_kwargs), else the model's configured default, else
+	// on. The template reads a real bool.
+	r["enable_thinking"] = b.thinking(r)
+	if _, ok := r["reasoning_effort"]; !ok && b.cfg.DefaultParams.ReasoningEffort != "" {
+		r["reasoning_effort"] = b.cfg.DefaultParams.ReasoningEffort
+	}
 
 	// When the tokenizer adds BOS itself, an empty bos_token keeps the
 	// template from adding a second one.
@@ -287,6 +289,20 @@ func (b *Backend) renderPrompt(d model.D) (string, error) {
 	}
 
 	return prompt, nil
+}
+
+// thinking reports whether the reply may reason first.
+func (b *Backend) thinking(d model.D) bool {
+	switch v := d["enable_thinking"].(type) {
+	case bool:
+		return v
+	case string:
+		return v == model.ThinkingEnabled
+	}
+	if t := b.cfg.DefaultParams.Thinking; t != "" {
+		return t == model.ThinkingEnabled
+	}
+	return model.DefEnableThinking == model.ThinkingEnabled
 }
 
 func (b *Backend) responseModelID() string {
@@ -310,39 +326,6 @@ func usageFor(prompt, completion int, firstToken, total time.Duration) model.Usa
 	}
 
 	return u
-}
-
-func delta(id, object, modelID, text string) model.ChatResponse {
-	return model.ChatResponse{
-		ID:                id,
-		Object:            object,
-		Created:           time.Now().Unix(),
-		Model:             modelID,
-		SystemFingerprint: "fp_kronk",
-		Choices: []model.Choice{{
-			Delta: &model.ResponseMessage{Role: model.RoleAssistant, Content: text},
-		}},
-	}
-}
-
-func finalResponse(id, object, modelID, content, finish string, withUsage bool, u model.Usage) model.ChatResponse {
-	resp := model.ChatResponse{
-		ID:                id,
-		Object:            object,
-		Created:           time.Now().Unix(),
-		Model:             modelID,
-		SystemFingerprint: "fp_kronk",
-		Choices: []model.Choice{{
-			Message:         &model.ResponseMessage{Role: model.RoleAssistant, Content: content},
-			Delta:           &model.ResponseMessage{},
-			FinishReasonPtr: &finish,
-		}},
-	}
-	if withUsage {
-		resp.Usage = &u
-	}
-
-	return resp
 }
 
 // =============================================================================
