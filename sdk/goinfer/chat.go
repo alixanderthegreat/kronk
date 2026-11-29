@@ -10,6 +10,7 @@ import (
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/google/uuid"
+	"github.com/townsendmerino/goinfer/decoder"
 )
 
 const streamBuffer = 32
@@ -132,7 +133,10 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 	if b.session != nil {
 		generate = b.session.Generate
 	}
-	tokens, gen := generate(genCtx, prompt, req.maxTokens, req.sampling)
+	tokens, gen := b.speculate(genCtx, prompt, req)
+	if tokens == nil {
+		tokens, gen = generate(genCtx, prompt, req.maxTokens, req.sampling)
+	}
 
 	stream := b.tok.NewStream()
 	stops := newStopMatcher(req.stops)
@@ -222,6 +226,22 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 			Usage:             &usage,
 		})
 	}
+}
+
+// speculate runs a greedy request through the MTP head's speculative decoder,
+// whose output is the model's own greedy output. It returns a nil channel
+// when the request isn't one it serves (sampling, penalties) or there is no
+// head, and the caller decodes as usual.
+func (b *Backend) speculate(ctx context.Context, prompt []int, req request) (<-chan int, *decoder.Generation) {
+	sp := req.sampling
+	if b.spec == nil || sp.Temperature != 0 || sp.LogitProcessor != nil || sp.HistoryDependent() {
+		return nil, nil
+	}
+	tokens, gen, err := b.spec.GenerateStream(ctx, prompt, req.maxTokens, sp)
+	if err != nil {
+		return nil, nil
+	}
+	return tokens, gen
 }
 
 // renderPrompt renders the request with the model's chat template, the way

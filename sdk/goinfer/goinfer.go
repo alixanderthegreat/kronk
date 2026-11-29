@@ -27,6 +27,12 @@
 //   - GOINFER_KV_PRECISION: the GPU KV cache's precision ("" or "auto", "f32",
 //     "f16", "i8"); see goinfer's decoder.Options.KVPrecision. goinfer's
 //     default on CUDA is f16, which is lossy: "f32" is bit-exact.
+//   - GOINFER_MTP: when set, a GPU model's own multi-token-prediction head
+//     (a Qwen3.5 GGUF's NextN layer) drafts tokens that the model verifies in
+//     one batched pass, GOINFER_MTP_DEPTH (default 3) at a time. It serves
+//     greedy requests (temperature 0, no penalties), whose output it leaves
+//     unchanged; other requests decode as before. A model it can't attach to
+//     fails the load.
 package goinfer
 
 import (
@@ -45,8 +51,13 @@ import (
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
+
+// defaultMTPDepth is how many tokens the MTP head drafts per verify when
+// GOINFER_MTP_DEPTH is unset: the fastest depth measured on Qwen3.5-27B.
+const defaultMTPDepth = 3
 
 // defaultContextWindow is the context window when the configuration sets
 // none, matching the llama.cpp backend's default.
@@ -65,8 +76,9 @@ type Backend struct {
 	stopIDs  []int
 	window   int
 	engine   string
-	mu       sync.Mutex       // one generation at a time
-	session  *decoder.Session // CPU only: prefix reuse across turns; nil on a GPU
+	mu       sync.Mutex         // one generation at a time
+	session  *decoder.Session   // CPU only: prefix reuse across turns; nil on a GPU
+	spec     *decoder.BlockSpec // GOINFER_MTP: the MTP head's speculative decoder; nil when off
 	closeErr error
 	closed   bool
 }
@@ -137,6 +149,10 @@ func load(cfg model.Config) (*Backend, error) {
 		// a quiet fall back to the CPU. "auto" may still choose the CPU.
 		RequireBackend: engine != "cpu" && engine != "auto",
 	}
+	mtp := os.Getenv("GOINFER_MTP") != ""
+	if mtp {
+		opts.Knobs = &decoder.Knobs{"GOINFER_MTP": "1"} // keep the head at load
+	}
 
 	mdl, err := decoder.Load(path, opts)
 	if err != nil {
@@ -160,6 +176,12 @@ func load(cfg model.Config) (*Backend, error) {
 	if b.engine == "cpu" {
 		b.session = mdl.NewSession(window)
 	}
+	if mtp {
+		if b.spec, err = attachMTP(mdl); err != nil {
+			mdl.Close()
+			return nil, fmt.Errorf("goinfer: load: GOINFER_MTP: %w", err)
+		}
+	}
 
 	b.bosText = b.tokenText(meta, "tokenizer.ggml.bos_token_id")
 	b.eosText = b.tokenText(meta, "tokenizer.ggml.eos_token_id")
@@ -178,6 +200,24 @@ func load(cfg model.Config) (*Backend, error) {
 	}
 
 	return &b, nil
+}
+
+// attachMTP attaches the model's MTP head as a speculative decoder drafting
+// GOINFER_MTP_DEPTH tokens per verify.
+func attachMTP(mdl *decoder.Model) (*decoder.BlockSpec, error) {
+	depth := defaultMTPDepth
+	if v := os.Getenv("GOINFER_MTP_DEPTH"); v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("GOINFER_MTP_DEPTH=%q: want a positive number of drafts", v)
+		}
+		depth = n
+	}
+	d, err := resident.NewMTPDrafter(mdl.Weights(), depth)
+	if err != nil {
+		return nil, err
+	}
+	return mdl.NewBlockSpec(d, d.Taps())
 }
 
 // templateScript is Config.JinjaFile when set, else the model's own template,
