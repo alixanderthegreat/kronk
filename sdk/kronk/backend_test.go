@@ -176,3 +176,52 @@ func TestNewWithBackend_loaderErrorIsReturned(t *testing.T) {
 func TestModelModelIsABackend(t *testing.T) {
 	var _ Backend = (*model.Model)(nil)
 }
+
+func TestNewWithContext_registeredBackend(t *testing.T) {
+	fake := &fakeBackend{}
+	RegisterBackend("fake-registered", func(ctx context.Context, cfg model.Config) (Backend, error) {
+		fake.cfg = cfg
+		return fake, nil
+	})
+
+	// No Init: a registered engine doesn't need llama.cpp.
+	krn, err := NewWithContext(t.Context(), func(c *model.Config) {
+		c.Backend = "fake-registered"
+		c.BackendOptions = map[string]string{"k": "v"}
+	})
+	if err != nil {
+		t.Fatalf("new: %v", err)
+	}
+	if got := fake.cfg.BackendOptions["k"]; got != "v" {
+		t.Errorf("the loader got options %v, want k=v", fake.cfg.BackendOptions)
+	}
+	if err := krn.Unload(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if !fake.unloaded {
+		t.Error("unloading Kronk didn't unload the registered backend")
+	}
+
+	if _, err := NewWithContext(t.Context(), func(c *model.Config) { c.Backend = "not-built-in" }); err == nil {
+		t.Error("a backend nothing registered loaded")
+	}
+}
+
+func TestRegisterBackend_refuses(t *testing.T) {
+	load := func(ctx context.Context, cfg model.Config) (Backend, error) { return &fakeBackend{}, nil }
+	RegisterBackend("fake-twice", load)
+
+	for _, tc := range []struct {
+		name string
+		load BackendLoader
+	}{{"", load}, {"llama.cpp", load}, {"fake-nil", nil}, {"fake-twice", load}} {
+		func() {
+			defer func() {
+				if recover() == nil {
+					t.Errorf("RegisterBackend(%q) didn't panic", tc.name)
+				}
+			}()
+			RegisterBackend(tc.name, tc.load)
+		}()
+	}
+}

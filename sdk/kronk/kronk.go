@@ -40,14 +40,25 @@ func New(opts ...model.Option) (*Kronk, error) {
 
 // NewWithContext provides the ability to use models in a concurrently safe way.
 // The context is used to support logging trace ids during model loading.
+//
+// A configuration whose Backend names an engine registered with
+// RegisterBackend loads on that engine, as NewWithBackend would load it.
 func NewWithContext(ctx context.Context, opts ...model.Option) (*Kronk, error) {
+	cfg := model.NewConfig(opts...)
+
+	load, err := registeredBackend(cfg.Backend)
+	if err != nil {
+		return nil, fmt.Errorf("new: %w", err)
+	}
+	if load != nil {
+		return newKronk(ctx, cfg, load)
+	}
+
 	if !Initialized() {
 		return nil, fmt.Errorf("new: the Init() function has not been called")
 	}
 
 	// -------------------------------------------------------------------------
-
-	cfg := model.NewConfig(opts...)
 
 	// When opted in, seed unset settings from a hardware-aware analysis of the
 	// model. Explicit options always win; on any failure the original config is

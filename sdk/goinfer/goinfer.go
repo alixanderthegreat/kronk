@@ -15,9 +15,15 @@
 // controls, media) is refused with an error wrapping errors.ErrUnsupported, as
 // are embeddings, rerank, decisions and speech.
 //
+// Importing the package registers it with kronk as the backend "goinfer", so
+// a model whose configuration sets backend: goinfer loads on it in a program
+// that links it in (cmd/kronk in this module is the kronk command with it).
+//
 // It runs on goinfer's CPU backend by default. Built with -tags cuda it can
 // run on goinfer's native CUDA backend, which needs only the NVIDIA driver.
-// Two environment variables choose:
+// These settings choose, each read from the model's backend options
+// (Config.BackendOptions, model_config.yaml's backend-options) by its name,
+// or else from the environment variable of that name:
 //
 //   - GOINFER_BACKEND: "cpu" (the default), "cuda", or "auto". A named GPU
 //     backend that can't take the model fails the load rather than falling
@@ -33,12 +39,17 @@
 //     is unchanged token for token, and sampled output keeps its
 //     distribution. A greedy request with penalties decodes as before. A
 //     model it can't attach to fails the load.
+//
+// Any other option naming one of goinfer's knobs (GOINFER_CUDA_SPLIT, say)
+// is passed to it over the environment's value; see goinfer's
+// decoder.Options.Knobs.
 package goinfer
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -85,6 +96,20 @@ type Backend struct {
 
 var _ kronk.Backend = (*Backend)(nil)
 
+// BackendName is the name the package registers itself under with
+// kronk.RegisterBackend: the value of a model's Config.Backend.
+const BackendName = "goinfer"
+
+func init() { kronk.RegisterBackend(BackendName, Load) }
+
+// setting is the backend option name, or else the environment variable.
+func setting(cfg model.Config, name string) string {
+	if v, ok := cfg.BackendOptions[name]; ok {
+		return v
+	}
+	return os.Getenv(name)
+}
+
 // Load is a kronk.BackendLoader: it loads cfg.ModelFiles[0], a GGUF file.
 func Load(ctx context.Context, cfg model.Config) (kronk.Backend, error) {
 	b, err := load(cfg)
@@ -128,18 +153,18 @@ func load(cfg model.Config) (*Backend, error) {
 		return nil, fmt.Errorf("goinfer: load: tokenizer: %w", err)
 	}
 
-	engine := os.Getenv("GOINFER_BACKEND")
+	engine := setting(cfg, "GOINFER_BACKEND")
 	if engine == "" {
 		engine = "cpu"
 	}
 
 	opts := decoder.Options{
 		Backend: engine,
-		Quant:   os.Getenv("GOINFER_QUANT"),
+		Quant:   setting(cfg, "GOINFER_QUANT"),
 
 		// "" is goinfer's default: an f16 KV cache on CUDA where its
 		// kernels cover the family, f32 elsewhere.
-		KVPrecision: os.Getenv("GOINFER_KV_PRECISION"),
+		KVPrecision: setting(cfg, "GOINFER_KV_PRECISION"),
 
 		// Build the weights in memory rather than writing a transcoded
 		// sidecar file beside the model.
@@ -149,9 +174,16 @@ func load(cfg model.Config) (*Backend, error) {
 		// a quiet fall back to the CPU. "auto" may still choose the CPU.
 		RequireBackend: engine != "cpu" && engine != "auto",
 	}
-	mtp := os.Getenv("GOINFER_MTP") != ""
+	knobs := decoder.Knobs(maps.Clone(cfg.BackendOptions)) // goinfer ignores names that aren't its knobs
+	mtp := setting(cfg, "GOINFER_MTP") != ""
 	if mtp {
-		opts.Knobs = &decoder.Knobs{"GOINFER_MTP": "1"} // keep the head at load
+		if knobs == nil {
+			knobs = decoder.Knobs{}
+		}
+		knobs["GOINFER_MTP"] = "1" // keep the head at load
+	}
+	if knobs != nil {
+		opts.Knobs = &knobs
 	}
 
 	mdl, err := decoder.Load(path, opts)
@@ -177,7 +209,7 @@ func load(cfg model.Config) (*Backend, error) {
 		b.session = mdl.NewSession(window)
 	}
 	if mtp {
-		if b.spec, err = attachMTP(mdl); err != nil {
+		if b.spec, err = attachMTP(mdl, setting(cfg, "GOINFER_MTP_DEPTH")); err != nil {
 			mdl.Close()
 			return nil, fmt.Errorf("goinfer: load: GOINFER_MTP: %w", err)
 		}
@@ -204,9 +236,9 @@ func load(cfg model.Config) (*Backend, error) {
 
 // attachMTP attaches the model's MTP head as a speculative decoder drafting
 // GOINFER_MTP_DEPTH tokens per verify.
-func attachMTP(mdl *decoder.Model) (*decoder.BlockSpec, error) {
+func attachMTP(mdl *decoder.Model, v string) (*decoder.BlockSpec, error) {
 	depth := defaultMTPDepth
-	if v := os.Getenv("GOINFER_MTP_DEPTH"); v != "" {
+	if v != "" {
 		n, err := strconv.Atoi(v)
 		if err != nil || n < 1 {
 			return nil, fmt.Errorf("GOINFER_MTP_DEPTH=%q: want a positive number of drafts", v)

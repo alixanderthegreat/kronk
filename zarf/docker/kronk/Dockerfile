@@ -461,6 +461,13 @@ ARG MALINA_VERSION=""
 # from `git describe` or the release tag.
 ARG KRONK_VERSION="dev"
 
+# Non-empty builds the kronk binary with goinfer linked in (sdk/goinfer's
+# cmd/kronk, -tags cuda): a model whose model_config sets backend: goinfer
+# then runs on goinfer, every other model on llama.cpp as before. It needs
+# goinfer's source as a named build context:
+#   --build-arg KRONK_GOINFER=1 --build-context goinfer=PATH/TO/goinfer
+ARG KRONK_GOINFER=""
+
 # Note: BUILDPLATFORM / TARGETPLATFORM / TARGETOS / TARGETARCH are
 # automatically populated by BuildKit and must NOT be declared globally
 # here (declaring them with no default clobbers the auto-provided value).
@@ -479,7 +486,13 @@ ARG KRONK_VERSION="dev"
 #   docker buildx imagetools inspect ubuntu:26.04
 # and copy the index digest from the `Digest:` line. The same digest is
 # reused for the libs-fetcher and runtime stages below.
+# goinfer's source for KRONK_GOINFER: empty unless the build passes
+# --build-context goinfer=PATH, which replaces this stage.
+FROM scratch AS goinfer
+
 FROM --platform=$BUILDPLATFORM ubuntu:26.04@sha256:6a06111c3b0a8600feadb270aec771dc239bf407b25625f93f44ab00e11f4d3c AS builder
+
+ARG KRONK_GOINFER
 
 ARG BUILDPLATFORM
 ARG TARGETOS
@@ -613,16 +626,28 @@ RUN --mount=type=cache,target=/root/.npm \
 # build-arg flows only into the OCI image labels (set in the runtime
 # stages below) so the image metadata can encode the variant / SHA / tag
 # combo that produced it.
+#
+# With KRONK_GOINFER the binary is sdk/goinfer's cmd/kronk, built against the
+# goinfer source the goinfer build context holds (-mod=mod lets go.sum take
+# what that source requires).
+COPY --from=goinfer / /goinfer
 RUN --mount=type=cache,target=/root/.cache/go-build \
     --mount=type=cache,target=/root/go/pkg/mod \
-    CGO_ENABLED=0 \
-    GOOS=${TARGETOS} \
-    GOARCH=${TARGETARCH} \
-    go build \
-        -trimpath \
-        -ldflags="-s -w" \
-        -o /out/kronk \
-        ./cmd/kronk
+    set -eu; \
+    export CGO_ENABLED=0 GOOS=${TARGETOS} GOARCH=${TARGETARCH}; \
+    if [ -z "${KRONK_GOINFER}" ]; then \
+        go build -trimpath -ldflags="-s -w" -o /out/kronk ./cmd/kronk; \
+    else \
+        if [ ! -f /goinfer/go.mod ]; then \
+            echo "KRONK_GOINFER needs goinfer's source: --build-context goinfer=PATH" >&2; \
+            exit 1; \
+        fi; \
+        cd sdk/goinfer; \
+        go mod edit \
+            -replace github.com/townsendmerino/goinfer=/goinfer \
+            -replace github.com/townsendmerino/goinfer/backend/cuda=/goinfer/backend/cuda; \
+        go build -mod=mod -tags cuda -trimpath -ldflags="-s -w" -o /out/kronk ./cmd/kronk; \
+    fi
 
 # =============================================================================
 # Stage 2 — libs-fetcher

@@ -823,3 +823,32 @@ func TestAutoTuneApplied(t *testing.T) {
 		})
 	}
 }
+
+func TestBackendYAMLReachesKronkConfig(t *testing.T) {
+	var base, override ModelConfig
+	if err := yaml.Unmarshal([]byte("backend: other\nbackend-options:\n  A: base\n"), &base); err != nil {
+		t.Fatal(err)
+	}
+	if err := yaml.Unmarshal([]byte("backend: goinfer\nbackend-options:\n  QUANT: int4\n"), &override); err != nil {
+		t.Fatal(err)
+	}
+
+	MergeModelConfig(&base, override)
+	cfg := base.ToKronkConfig()
+
+	if cfg.Backend != "goinfer" {
+		t.Errorf("Backend = %q, want goinfer", cfg.Backend)
+	}
+	if len(cfg.BackendOptions) != 1 || cfg.BackendOptions["QUANT"] != "int4" {
+		t.Errorf("BackendOptions = %v, want only QUANT=int4: an override's options replace the base's", cfg.BackendOptions)
+	}
+	cfg.BackendOptions["QUANT"] = "mutated"
+	if override.BackendOptions["QUANT"] != "int4" {
+		t.Error("the config shares its options map with the model config it came from")
+	}
+
+	MergeModelConfig(&base, ModelConfig{})
+	if base.Backend != "goinfer" {
+		t.Error("an override without a backend cleared it")
+	}
+}
