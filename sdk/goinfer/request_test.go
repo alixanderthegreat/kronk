@@ -153,3 +153,35 @@ func TestParseRequest_mediaIsRefused(t *testing.T) {
 		t.Errorf("parseRequest with media content: got %v, want errors.ErrUnsupported", err)
 	}
 }
+
+// TestSamplingDefaults_fromModelConfig holds the backend to model_config.yaml's
+// sampling-parameters as the llama.cpp backend honors them: a request that
+// leaves a key out takes the model's configured value, a request that sets it
+// keeps its own, an unset (zero) config value leaves kronk's default, and the
+// request map is not modified.
+func TestSamplingDefaults_fromModelConfig(t *testing.T) {
+	b := &Backend{cfg: model.Config{DefaultParams: model.Params{Temperature: 0.4, TopK: 32, TopP: 0.9}}}
+
+	d := model.D{"messages": userMessage("hi")}
+	req, err := parseRequest(b.withSamplingDefaults(d), 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := req.sampling; float32(s.Temperature) != 0.4 || s.TopK != 32 || float32(s.TopP) != 0.9 {
+		t.Errorf("configured defaults not applied: temperature %v top_k %v top_p %v, want 0.4 32 0.9", s.Temperature, s.TopK, s.TopP)
+	}
+	if s := req.sampling; s.MinP != model.DefMinP || s.RepeatLastN != model.DefRepeatLastN {
+		t.Errorf("an unset config value replaced kronk's default: min_p %v repeat_last_n %v", s.MinP, s.RepeatLastN)
+	}
+	if len(d) != 1 {
+		t.Errorf("the request map was modified: %v", d)
+	}
+
+	req, err = parseRequest(b.withSamplingDefaults(model.D{"messages": userMessage("hi"), "temperature": 0.7, "top_k": 5}), 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s := req.sampling; s.Temperature != 0.7 || s.TopK != 5 || float32(s.TopP) != 0.9 {
+		t.Errorf("request values must win: temperature %v top_k %v top_p %v, want 0.7 5 0.9", s.Temperature, s.TopK, s.TopP)
+	}
+}

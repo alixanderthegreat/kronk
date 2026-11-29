@@ -66,7 +66,7 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 		return nil, err
 	}
 
-	req, err := parseRequest(d, b.window)
+	req, err := parseRequest(b.withSamplingDefaults(d), b.window)
 	if err != nil {
 		return nil, err
 	}
@@ -301,6 +301,40 @@ func (b *Backend) renderPrompt(d model.D) (string, error) {
 	}
 
 	return prompt, nil
+}
+
+// withSamplingDefaults is d with the model's configured sampling defaults
+// (model_config.yaml's sampling-parameters, Config.DefaultParams) filled in
+// for every key the request leaves out, as the llama.cpp backend applies them.
+// A zero in the config means unset, so kronk's own default stands. The request
+// map is not modified.
+func (b *Backend) withSamplingDefaults(d model.D) model.D {
+	dp := b.cfg.DefaultParams
+	defaults := []struct {
+		key string
+		val any
+		set bool
+	}{
+		{"temperature", dp.Temperature, dp.Temperature != 0},
+		{"top_k", dp.TopK, dp.TopK != 0},
+		{"top_p", dp.TopP, dp.TopP != 0},
+		{"min_p", dp.MinP, dp.MinP != 0},
+		{"repeat_penalty", dp.RepeatPenalty, dp.RepeatPenalty != 0},
+		{"repeat_last_n", dp.RepeatLastN, dp.RepeatLastN != 0},
+		{"presence_penalty", dp.PresencePenalty, dp.PresencePenalty != 0},
+		{"frequency_penalty", dp.FrequencyPenalty, dp.FrequencyPenalty != 0},
+	}
+	out, cloned := d, false
+	for _, f := range defaults {
+		if _, ok := d[f.key]; ok || !f.set {
+			continue
+		}
+		if !cloned {
+			out, cloned = maps.Clone(d), true
+		}
+		out[f.key] = f.val
+	}
+	return out
 }
 
 // thinking reports whether the reply may reason first.
