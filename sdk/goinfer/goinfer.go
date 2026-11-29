@@ -29,10 +29,10 @@
 //     default on CUDA is f16, which is lossy: "f32" is bit-exact.
 //   - GOINFER_MTP: when set, a GPU model's own multi-token-prediction head
 //     (a Qwen3.5 GGUF's NextN layer) drafts tokens that the model verifies in
-//     one batched pass, GOINFER_MTP_DEPTH (default 3) at a time. It serves
-//     greedy requests (temperature 0, no penalties), whose output it leaves
-//     unchanged; other requests decode as before. A model it can't attach to
-//     fails the load.
+//     one batched pass, GOINFER_MTP_DEPTH (default 3) at a time. Greedy output
+//     is unchanged token for token, and sampled output keeps its
+//     distribution. A greedy request with penalties decodes as before. A
+//     model it can't attach to fails the load.
 package goinfer
 
 import (

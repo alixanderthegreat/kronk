@@ -228,13 +228,14 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 	}
 }
 
-// speculate runs a greedy request through the MTP head's speculative decoder,
-// whose output is the model's own greedy output. It returns a nil channel
-// when the request isn't one it serves (sampling, penalties) or there is no
-// head, and the caller decodes as usual.
+// speculate runs a request through the MTP head's speculative decoder, whose
+// output follows the model's own: token for token when greedy, in
+// distribution when sampled. It returns a nil channel when the request isn't
+// one it serves (penalties without temperature) or there is no head, and the
+// caller decodes as usual.
 func (b *Backend) speculate(ctx context.Context, prompt []int, req request) (<-chan int, *decoder.Generation) {
 	sp := req.sampling
-	if b.spec == nil || sp.Temperature != 0 || sp.LogitProcessor != nil || sp.HistoryDependent() {
+	if b.spec == nil || sp.LogitProcessor != nil || sp.Temperature <= 0 && sp.HistoryDependent() {
 		return nil, nil
 	}
 	tokens, gen, err := b.spec.GenerateStream(ctx, prompt, req.maxTokens, sp)
