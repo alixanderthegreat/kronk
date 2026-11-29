@@ -493,6 +493,24 @@ Changes to the interface must keep `*model.Model` satisfying it
 (`TestModelModelIsABackend`), and `sdk/kronk/backend_test.go` must keep passing
 without llama.cpp's libraries.
 
+`sdk/goinfer` is a second backend, on goinfer (a pure-Go engine), in its own Go module
+so its dependencies stay out of Kronk's. `goinfer.Load` is its `BackendLoader`. It
+serves text chat and tokenize for one GGUF, rendering prompts with the same Jinja
+engine and template as the llama.cpp backend, and refuses with `ErrUnsupported` every
+request key it doesn't implement (the list is `refusedKeys` in `request.go`) rather
+than ignoring it. Its parity suite runs one model on both backends and requires the
+same answers at temperature 0; a divergence passes only where llama.cpp's own top two
+candidates were within 0.15 nats, since the engines' arithmetic differs:
+
+```shell
+cd sdk/goinfer
+KRONK_PARITY_MODEL=/path/model.gguf go test -tags goinfer_parity -run Parity -v .
+```
+
+`KRONK_PARITY_LIBS` points at llama.cpp's libraries when they aren't in the default
+location. The suite needs a model both engines support; a small instruct model in Q8_0
+runs it in seconds on a CPU.
+
 ### 20.6 Core Inference Invariants
 
 #### 20.6.1 IMC sessions, slots, and external storage
