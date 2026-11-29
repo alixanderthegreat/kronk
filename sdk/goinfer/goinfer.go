@@ -70,7 +70,7 @@ import (
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
-	"github.com/townsendmerino/goinfer/decoder/resident"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
@@ -280,7 +280,7 @@ func attachMTP(mdl *decoder.Model, v string) (*decoder.BlockSpec, error) {
 		}
 		depth = n
 	}
-	d, err := resident.NewMTPDrafter(mdl.Weights(), depth)
+	d, err := mtp.NewDrafter(mdl.Weights(), depth)
 	if err != nil {
 		return nil, err
 	}
