@@ -37,6 +37,10 @@
 //   - GOINFER_KV_PRECISION: the GPU KV cache's precision ("" or "auto", "f32",
 //     "f16", "i8"); see goinfer's decoder.Options.KVPrecision. goinfer's
 //     default on CUDA is f16, which is lossy: "f32" is bit-exact.
+//   - GOINFER_KV_HOST_BYTES: host memory for prefix snapshots (a byte count
+//     with an optional K, M or G; default 4G, 0 off), through which a model
+//     with recurrent layers resumes a conversation where the previous turn
+//     left it instead of reading it all again.
 //   - GOINFER_MTP: when set, a GPU model's own multi-token-prediction head
 //     (a Qwen3.5 GGUF's NextN layer) drafts tokens that the model verifies in
 //     one batched pass, GOINFER_MTP_DEPTH (default 3) at a time. Greedy output
@@ -69,6 +73,11 @@ import (
 	"github.com/townsendmerino/goinfer/decoder/resident"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
+
+// defaultKVHostBytes is the host memory prefix snapshots may hold when
+// GOINFER_KV_HOST_BYTES is unset: room for a long agent conversation's KV on
+// a large model. It is pinned only while a snapshot is held.
+const defaultKVHostBytes = 4 << 30
 
 // defaultMTPDepth is how many tokens the MTP head drafts per verify when
 // GOINFER_MTP_DEPTH is unset: the fastest depth measured on Qwen3.5-27B.
@@ -168,8 +177,17 @@ func load(cfg model.Config) (*Backend, error) {
 		window = defaultContextWindow
 	}
 
+	kvHostBytes, err := byteSize(setting(cfg, "GOINFER_KV_HOST_BYTES"), defaultKVHostBytes)
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: GOINFER_KV_HOST_BYTES: %w", err)
+	}
+
 	opts := decoder.Options{
 		Backend: engine,
+
+		// Prefix snapshots in host memory: how a model with recurrent layers
+		// keeps its state where the next turn parts from this one (kvScope).
+		KVHostBytes: kvHostBytes,
 
 		// The GPU KV holds the whole context window, so a long conversation
 		// doesn't run past it; goinfer caps it at the model's own window and
@@ -322,6 +340,32 @@ func (b *Backend) tokenText(meta map[string]string, key string) string {
 	}
 
 	return string(b.tok.TokenText(int(atoi(v))))
+}
+
+// byteSize reads a byte count with an optional K, M or G suffix (powers of
+// 1024); "" is def and "0" is off.
+func byteSize(s string, def int64) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return def, nil
+	}
+	mult := int64(1)
+	switch strings.ToUpper(s[len(s)-1:]) {
+	case "K":
+		mult = 1 << 10
+	case "M":
+		mult = 1 << 20
+	case "G":
+		mult = 1 << 30
+	}
+	if mult > 1 {
+		s = s[:len(s)-1]
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("want a byte count with an optional K, M or G, got %q", s)
+	}
+	return n * mult, nil
 }
 
 func atoi(s string) int64 {

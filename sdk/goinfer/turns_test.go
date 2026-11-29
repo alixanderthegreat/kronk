@@ -66,7 +66,8 @@ func TestTurns_prefixReuse(t *testing.T) {
 		}
 		reply := resp.Choices[0].Message.Content
 		u := resp.Usage
-		t.Logf("turn %d: %d prompt tokens, first token %.0f ms, decode %.1f tok/s: %q", turn, u.PromptTokens, u.TimeToFirstTokenMS, u.TokensPerSecond, reply)
+		t.Logf("turn %d: %d prompt tokens (%d reused), first token %.0f ms, decode %.1f tok/s: %q",
+			turn, u.PromptTokens, u.PromptTokensDetails.CachedTokens, u.TimeToFirstTokenMS, u.TokensPerSecond, reply)
 		msgs = append(msgs, model.D{"role": "assistant", "content": reply})
 	}
 }

@@ -95,6 +95,13 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	id := "chatcmpl-" + uuid.New().String()
 	out := model.NewChatOutput(b.parser, d, prompt, id, model.ObjectChatText, b.responseModelID(), streaming)
 
+	// On a GPU, goinfer reuses what the previous turn left in its KV; the
+	// scope tells it where this turn's successor will part from the prompt.
+	// (On the CPU a Session finds its own shared prefix.)
+	if b.session == nil {
+		ctx = decoder.WithKVScope(ctx, b.kvScope(d, ids))
+	}
+
 	ch := make(chan model.ChatResponse, streamBuffer)
 	go b.generate(ctx, req, out, id, ids, ch)
 
@@ -204,6 +211,7 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	}
 
 	usage := usageFor(len(prompt), generated, firstToken, time.Since(start))
+	usage.PromptTokensDetails.CachedTokens = gen.PrefillReused
 
 	err := gen.Err()
 	if stopped && errors.Is(err, context.Canceled) && ctx.Err() == nil {
