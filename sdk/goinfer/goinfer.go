@@ -163,9 +163,20 @@ func load(cfg model.Config) (*Backend, error) {
 		engine = "cpu"
 	}
 
+	window := cfg.ContextWindow()
+	if window <= 0 {
+		window = defaultContextWindow
+	}
+
 	opts := decoder.Options{
 		Backend: engine,
-		Quant:   setting(cfg, "GOINFER_QUANT"),
+
+		// The GPU KV holds the whole context window, so a long conversation
+		// doesn't run past it; goinfer caps it at the model's own window and
+		// fails the load if it doesn't fit beside the weights.
+		ResidentContext: window,
+
+		Quant: setting(cfg, "GOINFER_QUANT"),
 
 		// "" is goinfer's default: an f16 KV cache on CUDA where its
 		// kernels cover the family, f32 elsewhere.
@@ -194,11 +205,6 @@ func load(cfg model.Config) (*Backend, error) {
 	mdl, err := decoder.Load(path, opts)
 	if err != nil {
 		return nil, fmt.Errorf("goinfer: load: backend %q: %w", engine, err)
-	}
-
-	window := cfg.ContextWindow()
-	if window <= 0 {
-		window = defaultContextWindow
 	}
 
 	b := Backend{

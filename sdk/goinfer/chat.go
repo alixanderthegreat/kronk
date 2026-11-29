@@ -88,6 +88,10 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	req.maxTokens = min(req.maxTokens, b.window-len(ids))
 	req.sampling.StopIDs = b.stopIDs
 
+	// A non-streaming response always carries usage; a stream only when
+	// stream_options.include_usage asks.
+	req.includeUsage = req.includeUsage || !streaming
+
 	id := "chatcmpl-" + uuid.New().String()
 	out := model.NewChatOutput(b.parser, d, prompt, id, model.ObjectChatText, b.responseModelID(), streaming)
 
