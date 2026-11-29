@@ -6,23 +6,58 @@
 //	)
 //
 // It serves text chat (streaming and not) and tokenize for a single GGUF
-// model. The prompt is rendered with kronk's own Jinja engine from the model's
-// chat template (or Config.JinjaFile), exactly as the llama.cpp backend
-// renders it. Sampling honours temperature, top_k, top_p, min_p, seed,
-// max_tokens, stop, repeat_penalty, repeat_last_n, presence_penalty and
-// frequency_penalty. A request using anything else that changes the output
-// (tools, response_format, grammar, logprobs, logit_bias, n > 1, reasoning
-// controls, media) is refused with an error wrapping errors.ErrUnsupported, as
-// are embeddings, rerank, decisions and speech.
+// model. The request is prepared and the prompt rendered with kronk's own
+// Jinja engine from the model's chat template (or Config.JinjaFile), as the
+// llama.cpp backend does both, and the output goes through the same parser
+// for the model's family, which splits reasoning (enable_thinking,
+// reasoning_effort) from the answer and parses tool calls (tools, with
+// tool_choice auto or none). Sampling honours temperature, top_k, top_p,
+// min_p, seed, max_tokens, stop, repeat_penalty, repeat_last_n,
+// presence_penalty and frequency_penalty. A request using anything else that
+// changes the output (response_format, grammar, a forced tool_choice,
+// logprobs, logit_bias, n > 1, media) is refused with an error wrapping
+// errors.ErrUnsupported, as are embeddings, rerank, decisions and speech. A
+// configured vision projector is not loaded.
 //
-// It runs on goinfer's CPU backend. GOINFER_BACKEND names another of
-// goinfer's backends; one not compiled into the binary falls back to the CPU.
+// Importing the package registers it with kronk as the backend "goinfer", so
+// a model whose configuration sets backend: goinfer loads on it in a program
+// that links it in (cmd/kronk in this module is the kronk command with it).
+//
+// It runs on goinfer's CPU backend by default. Built with -tags cuda it can
+// run on goinfer's native CUDA backend, which needs only the NVIDIA driver.
+// These settings choose, each read from the model's backend options
+// (Config.BackendOptions, model_config.yaml's backend-options) by its name,
+// or else from the environment variable of that name:
+//
+//   - GOINFER_BACKEND: "cpu" (the default), "cuda", or "auto". A named GPU
+//     backend that can't take the model fails the load rather than falling
+//     back to the CPU; "auto" may choose the CPU.
+//   - GOINFER_QUANT: goinfer's weight format ("" for f32, "int8", "int8int8",
+//     "int4"); see goinfer's decoder.Options.Quant.
+//   - GOINFER_KV_PRECISION: the GPU KV cache's precision ("" or "auto", "f32",
+//     "f16", "i8"); see goinfer's decoder.Options.KVPrecision. goinfer's
+//     default on CUDA is f16, which is lossy: "f32" is bit-exact.
+//   - GOINFER_KV_HOST_BYTES: host memory for prefix snapshots (a byte count
+//     with an optional K, M or G; default 4G, 0 off), through which a model
+//     with recurrent layers resumes a conversation where the previous turn
+//     left it instead of reading it all again.
+//   - GOINFER_MTP: when set, a GPU model's own multi-token-prediction head
+//     (a Qwen3.5 GGUF's NextN layer) drafts tokens that the model verifies in
+//     one batched pass, GOINFER_MTP_DEPTH (default 3) at a time. Greedy output
+//     is unchanged token for token, and sampled output keeps its
+//     distribution. A greedy request with penalties decodes as before. A
+//     model it can't attach to fails the load.
+//
+// Any other option naming one of goinfer's knobs (GOINFER_CUDA_SPLIT, say)
+// is passed to it over the environment's value; see goinfer's
+// decoder.Options.Knobs.
 package goinfer
 
 import (
 	"context"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -35,8 +70,18 @@ import (
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
+	"github.com/townsendmerino/goinfer/decoder/mtp"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
+
+// defaultKVHostBytes is the host memory prefix snapshots may hold when
+// GOINFER_KV_HOST_BYTES is unset: room for a long agent conversation's KV on
+// a large model. It is pinned only while a snapshot is held.
+const defaultKVHostBytes = 4 << 30
+
+// defaultMTPDepth is how many tokens the MTP head drafts per verify when
+// GOINFER_MTP_DEPTH is unset: the fastest depth measured on Qwen3.5-27B.
+const defaultMTPDepth = 3
 
 // defaultContextWindow is the context window when the configuration sets
 // none, matching the llama.cpp backend's default.
@@ -49,19 +94,35 @@ type Backend struct {
 	mdl      *decoder.Model
 	tok      *tokenizer.Tokenizer
 	tmpl     *jinja.Template
+	parser   model.Parser // splits reasoning, answer and tool calls; nil treats all output as answer
 	addBOS   bool
 	bosText  string
 	eosText  string
 	stopIDs  []int
 	window   int
 	engine   string
-	mu       sync.Mutex // one generation at a time: a Session backs one sequence
-	session  *decoder.Session
+	mu       sync.Mutex         // one generation at a time
+	session  *decoder.Session   // CPU only: prefix reuse across turns; nil on a GPU
+	spec     *decoder.BlockSpec // GOINFER_MTP: the MTP head's speculative decoder; nil when off
 	closeErr error
 	closed   bool
 }
 
 var _ kronk.Backend = (*Backend)(nil)
+
+// BackendName is the name the package registers itself under with
+// kronk.RegisterBackend: the value of a model's Config.Backend.
+const BackendName = "goinfer"
+
+func init() { kronk.RegisterBackend(BackendName, Load) }
+
+// setting is the backend option name, or else the environment variable.
+func setting(cfg model.Config, name string) string {
+	if v, ok := cfg.BackendOptions[name]; ok {
+		return v
+	}
+	return os.Getenv(name)
+}
 
 // Load is a kronk.BackendLoader: it loads cfg.ModelFiles[0], a GGUF file.
 func Load(ctx context.Context, cfg model.Config) (kronk.Backend, error) {
@@ -77,9 +138,9 @@ func load(cfg model.Config) (*Backend, error) {
 	if len(cfg.ModelFiles) != 1 {
 		return nil, fmt.Errorf("goinfer: load: want one model file, got %d: %w", len(cfg.ModelFiles), errors.ErrUnsupported)
 	}
-	if cfg.ProjFile != "" {
-		return nil, fmt.Errorf("goinfer: load: projector files: %w", errors.ErrUnsupported)
-	}
+	// A vision projector isn't loaded: the model serves text, and a request
+	// carrying media is refused (parseRequest).
+	cfg.ProjFile = ""
 
 	path := cfg.ModelFiles[0]
 
@@ -106,16 +167,9 @@ func load(cfg model.Config) (*Backend, error) {
 		return nil, fmt.Errorf("goinfer: load: tokenizer: %w", err)
 	}
 
-	engine := os.Getenv("GOINFER_BACKEND")
+	engine := setting(cfg, "GOINFER_BACKEND")
 	if engine == "" {
 		engine = "cpu"
-	}
-
-	// DirectLoad builds the weights in memory rather than writing a
-	// transcoded sidecar file beside the model.
-	mdl, err := decoder.Load(path, decoder.Options{Backend: engine, DirectLoad: true})
-	if err != nil {
-		return nil, fmt.Errorf("goinfer: load: %w", err)
 	}
 
 	window := cfg.ContextWindow()
@@ -123,16 +177,78 @@ func load(cfg model.Config) (*Backend, error) {
 		window = defaultContextWindow
 	}
 
-	b := Backend{
-		cfg:     cfg,
-		mdl:     mdl,
-		tok:     tok,
-		tmpl:    tmpl,
-		addBOS:  meta["tokenizer.ggml.add_bos_token"] == "true",
-		window:  window,
-		engine:  mdl.EffectiveBackend(),
-		session: mdl.NewSession(window),
+	kvHostBytes, err := byteSize(setting(cfg, "GOINFER_KV_HOST_BYTES"), defaultKVHostBytes)
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: GOINFER_KV_HOST_BYTES: %w", err)
 	}
+
+	opts := decoder.Options{
+		Backend: engine,
+
+		// Prefix snapshots in host memory: how a model with recurrent layers
+		// keeps its state where the next turn parts from this one (kvScope).
+		KVHostBytes: kvHostBytes,
+
+		// The GPU KV holds the whole context window, so a long conversation
+		// doesn't run past it; goinfer caps it at the model's own window and
+		// fails the load if it doesn't fit beside the weights.
+		ResidentContext: window,
+
+		Quant: setting(cfg, "GOINFER_QUANT"),
+
+		// "" is goinfer's default: an f16 KV cache on CUDA where its
+		// kernels cover the family, f32 elsewhere.
+		KVPrecision: setting(cfg, "GOINFER_KV_PRECISION"),
+
+		// Build the weights in memory rather than writing a transcoded
+		// sidecar file beside the model.
+		DirectLoad: true,
+
+		// A named GPU backend that can't take the model is an error, not
+		// a quiet fall back to the CPU. "auto" may still choose the CPU.
+		RequireBackend: engine != "cpu" && engine != "auto",
+	}
+	knobs := decoder.Knobs(maps.Clone(cfg.BackendOptions)) // goinfer ignores names that aren't its knobs
+	mtp := setting(cfg, "GOINFER_MTP") != ""
+	if mtp {
+		if knobs == nil {
+			knobs = decoder.Knobs{}
+		}
+		knobs["GOINFER_MTP"] = "1" // keep the head at load
+	}
+	if knobs != nil {
+		opts.Knobs = &knobs
+	}
+
+	mdl, err := decoder.Load(path, opts)
+	if err != nil {
+		return nil, fmt.Errorf("goinfer: load: backend %q: %w", engine, err)
+	}
+
+	b := Backend{
+		cfg:    cfg,
+		mdl:    mdl,
+		tok:    tok,
+		tmpl:   tmpl,
+		addBOS: meta["tokenizer.ggml.add_bos_token"] == "true",
+		window: window,
+		engine: mdl.EffectiveBackend(),
+	}
+	if b.engine == "cpu" {
+		b.session = mdl.NewSession(window)
+	}
+	if mtp {
+		if b.spec, err = attachMTP(mdl, setting(cfg, "GOINFER_MTP_DEPTH")); err != nil {
+			mdl.Close()
+			return nil, fmt.Errorf("goinfer: load: GOINFER_MTP: %w", err)
+		}
+	}
+
+	b.parser = model.SelectParser(model.Fingerprint{
+		ChatTemplate: script,
+		Architecture: meta["general.architecture"],
+		ModelName:    meta["general.name"],
+	})
 
 	b.bosText = b.tokenText(meta, "tokenizer.ggml.bos_token_id")
 	b.eosText = b.tokenText(meta, "tokenizer.ggml.eos_token_id")
@@ -151,6 +267,24 @@ func load(cfg model.Config) (*Backend, error) {
 	}
 
 	return &b, nil
+}
+
+// attachMTP attaches the model's MTP head as a speculative decoder drafting
+// GOINFER_MTP_DEPTH tokens per verify.
+func attachMTP(mdl *decoder.Model, v string) (*decoder.BlockSpec, error) {
+	depth := defaultMTPDepth
+	if v != "" {
+		n, err := strconv.Atoi(v)
+		if err != nil || n < 1 {
+			return nil, fmt.Errorf("GOINFER_MTP_DEPTH=%q: want a positive number of drafts", v)
+		}
+		depth = n
+	}
+	d, err := mtp.NewDrafter(mdl.Weights(), depth)
+	if err != nil {
+		return nil, err
+	}
+	return mdl.NewBlockSpec(d, d.Taps())
 }
 
 // templateScript is Config.JinjaFile when set, else the model's own template,
@@ -206,6 +340,32 @@ func (b *Backend) tokenText(meta map[string]string, key string) string {
 	}
 
 	return string(b.tok.TokenText(int(atoi(v))))
+}
+
+// byteSize reads a byte count with an optional K, M or G suffix (powers of
+// 1024); "" is def and "0" is off.
+func byteSize(s string, def int64) (int64, error) {
+	s = strings.TrimSpace(s)
+	if s == "" {
+		return def, nil
+	}
+	mult := int64(1)
+	switch strings.ToUpper(s[len(s)-1:]) {
+	case "K":
+		mult = 1 << 10
+	case "M":
+		mult = 1 << 20
+	case "G":
+		mult = 1 << 30
+	}
+	if mult > 1 {
+		s = s[:len(s)-1]
+	}
+	n, err := strconv.ParseInt(s, 10, 64)
+	if err != nil || n < 0 {
+		return 0, fmt.Errorf("want a byte count with an optional K, M or G, got %q", s)
+	}
+	return n * mult, nil
 }
 
 func atoi(s string) int64 {

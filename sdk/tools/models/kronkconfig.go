@@ -2,6 +2,7 @@ package models
 
 import (
 	"fmt"
+	"maps"
 	"math"
 	"time"
 
@@ -342,6 +343,8 @@ func (s SamplingConfig) toParams() model.Params {
 // ModelConfig represents default model config settings.
 type ModelConfig struct {
 	Adapters                           []AdapterConfig           `yaml:"adapters,omitempty"`
+	Backend                            string                    `yaml:"backend,omitempty"`
+	BackendOptions                     map[string]string         `yaml:"backend-options,omitempty"`
 	PtrAdmissionTimeout                *Duration                 `yaml:"admission-timeout,omitempty"`
 	PtrCacheMinTokens                  *int                      `yaml:"cache-min-tokens,omitempty"`
 	CacheTypeK                         model.GGMLType            `yaml:"cache-type-k,omitempty"`
@@ -418,6 +421,8 @@ type DraftModelConfig struct {
 // ToKronkConfig converts a ModelConfig to a model.Config.
 func (mc ModelConfig) ToKronkConfig() model.Config {
 	cfg := model.Config{
+		Backend:                            mc.Backend,
+		BackendOptions:                     maps.Clone(mc.BackendOptions),
 		PtrCacheMinTokens:                  mc.PtrCacheMinTokens,
 		CacheTypeK:                         mc.CacheTypeK,
 		CacheTypeV:                         mc.CacheTypeV,

@@ -5,11 +5,11 @@ import (
 	"errors"
 	"fmt"
 	"maps"
-	"strings"
 	"time"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/google/uuid"
+	"github.com/townsendmerino/goinfer/decoder"
 )
 
 const streamBuffer = 32
@@ -61,7 +61,12 @@ func (b *Backend) ChatStreaming(ctx context.Context, d model.D) (<-chan model.Ch
 }
 
 func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan model.ChatResponse, error) {
-	req, err := parseRequest(d, b.window)
+	d, err := model.PrepareTextDocument(d, b.cfg.ChatTemplateKwargs)
+	if err != nil {
+		return nil, err
+	}
+
+	req, err := parseRequest(b.withSamplingDefaults(d), b.window)
 	if err != nil {
 		return nil, err
 	}
@@ -83,26 +88,43 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	req.maxTokens = min(req.maxTokens, b.window-len(ids))
 	req.sampling.StopIDs = b.stopIDs
 
+	// A non-streaming response always carries usage; a stream only when
+	// stream_options.include_usage asks.
+	req.includeUsage = req.includeUsage || !streaming
+
+	id := "chatcmpl-" + uuid.New().String()
+	out := model.NewChatOutput(b.parser, d, prompt, id, model.ObjectChatText, b.responseModelID(), streaming)
+
+	// On a GPU, goinfer reuses what the previous turn left in its KV; the
+	// scope tells it where this turn's successor will part from the prompt.
+	// (On the CPU a Session finds its own shared prefix.)
+	if b.session == nil {
+		ctx = decoder.WithKVScope(ctx, b.kvScope(d, ids))
+	}
+
 	ch := make(chan model.ChatResponse, streamBuffer)
-	go b.generate(ctx, req, ids, streaming, ch)
+	go b.generate(ctx, req, out, id, ids, ch)
 
 	return ch, nil
 }
 
-func (b *Backend) generate(ctx context.Context, req request, prompt []int, streaming bool, ch chan<- model.ChatResponse) {
+// generate decodes the reply to prompt and sends it as out shapes it: the
+// family's parser splits reasoning, answer and tool calls.
+func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutput, id string, prompt []int, ch chan<- model.ChatResponse) {
 	defer close(ch)
 
-	id := "chatcmpl-" + uuid.New().String()
 	modelID := b.responseModelID()
 	object := model.ObjectChatText
 
-	send := func(resp model.ChatResponse) bool {
-		select {
-		case ch <- resp:
-			return true
-		case <-ctx.Done():
-			return false
+	send := func(resps ...model.ChatResponse) bool {
+		for _, resp := range resps {
+			select {
+			case ch <- resp:
+			case <-ctx.Done():
+				return false
+			}
 		}
+		return true
 	}
 
 	fail := func(err error, u model.Usage) {
@@ -124,13 +146,23 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 	defer cancel()
 
 	start := time.Now()
-	tokens, gen := b.session.Generate(genCtx, prompt, req.maxTokens, req.sampling)
+	// On the CPU a Session reuses the previous turn's KV for a shared prompt
+	// prefix. On a GPU, Model.Generate runs on the resident runner, which
+	// keeps its KV on the device and reuses the prefix itself; a Session's
+	// host-side cache would take the generation off the GPU.
+	generate := b.mdl.Generate
+	if b.session != nil {
+		generate = b.session.Generate
+	}
+	tokens, gen := b.speculate(genCtx, prompt, req)
+	if tokens == nil {
+		tokens, gen = generate(genCtx, prompt, req.maxTokens, req.sampling)
+	}
 
 	stream := b.tok.NewStream()
 	stops := newStopMatcher(req.stops)
 
 	var (
-		content    strings.Builder
 		generated  int
 		firstToken time.Duration
 		stopped    bool
@@ -140,11 +172,7 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 		if text == "" {
 			return true
 		}
-		content.WriteString(text)
-		if !streaming {
-			return true
-		}
-		return send(delta(id, object, modelID, text))
+		return send(out.Write(text)...)
 	}
 
 	for tok := range tokens {
@@ -183,6 +211,7 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 	}
 
 	usage := usageFor(len(prompt), generated, firstToken, time.Since(start))
+	usage.PromptTokensDetails.CachedTokens = gen.PrefillReused
 
 	err := gen.Err()
 	if stopped && errors.Is(err, context.Canceled) && ctx.Err() == nil {
@@ -193,27 +222,39 @@ func (b *Backend) generate(ctx context.Context, req request, prompt []int, strea
 		return
 	}
 
-	finish := model.FinishReasonStop
-	if !stopped && generated >= req.maxTokens {
+	// "" is a natural end: stop, or tool_calls when the model called tools.
+	var finish string
+	switch {
+	case stopped:
+		finish = model.FinishReasonStop
+	case generated >= req.maxTokens:
 		finish = model.FinishReasonLength
 	}
 
-	final := finalResponse(id, object, modelID, content.String(), finish, !streaming, usage)
-	if !send(final) {
+	final, err := out.Finish(ctx, b.cfg.Log, finish, req.includeUsage, usage)
+	if !send(final...) {
 		return
 	}
-
-	if streaming && req.includeUsage {
-		send(model.ChatResponse{
-			ID:                final.ID,
-			Object:            final.Object,
-			Created:           final.Created,
-			Model:             final.Model,
-			SystemFingerprint: final.SystemFingerprint,
-			Choices:           []model.Choice{},
-			Usage:             &usage,
-		})
+	if err != nil {
+		fail(err, usage)
 	}
+}
+
+// speculate runs a request through the MTP head's speculative decoder, whose
+// output follows the model's own: token for token when greedy, in
+// distribution when sampled. It returns a nil channel when the request isn't
+// one it serves (penalties without temperature) or there is no head, and the
+// caller decodes as usual.
+func (b *Backend) speculate(ctx context.Context, prompt []int, req request) (<-chan int, *decoder.Generation) {
+	sp := req.sampling
+	if b.spec == nil || sp.LogitProcessor != nil || sp.Temperature <= 0 && sp.HistoryDependent() {
+		return nil, nil
+	}
+	tokens, gen, err := b.spec.GenerateStream(ctx, prompt, req.maxTokens, sp)
+	if err != nil {
+		return nil, nil
+	}
+	return tokens, gen
 }
 
 // renderPrompt renders the request with the model's chat template, the way
@@ -234,6 +275,14 @@ func (b *Backend) renderPrompt(d model.D) (string, error) {
 		r["add_generation_prompt"] = true
 	}
 
+	// Thinking is resolved as the llama.cpp backend resolves it: the request
+	// (or its chat_template_kwargs), else the model's configured default, else
+	// on. The template reads a real bool.
+	r["enable_thinking"] = b.thinking(r)
+	if _, ok := r["reasoning_effort"]; !ok && b.cfg.DefaultParams.ReasoningEffort != "" {
+		r["reasoning_effort"] = b.cfg.DefaultParams.ReasoningEffort
+	}
+
 	// When the tokenizer adds BOS itself, an empty bos_token keeps the
 	// template from adding a second one.
 	if _, ok := r["bos_token"]; !ok {
@@ -252,6 +301,54 @@ func (b *Backend) renderPrompt(d model.D) (string, error) {
 	}
 
 	return prompt, nil
+}
+
+// withSamplingDefaults is d with the model's configured sampling defaults
+// (model_config.yaml's sampling-parameters, Config.DefaultParams) filled in
+// for every key the request leaves out, as the llama.cpp backend applies them.
+// A zero in the config means unset, so kronk's own default stands. The request
+// map is not modified.
+func (b *Backend) withSamplingDefaults(d model.D) model.D {
+	dp := b.cfg.DefaultParams
+	defaults := []struct {
+		key string
+		val any
+		set bool
+	}{
+		{"temperature", dp.Temperature, dp.Temperature != 0},
+		{"top_k", dp.TopK, dp.TopK != 0},
+		{"top_p", dp.TopP, dp.TopP != 0},
+		{"min_p", dp.MinP, dp.MinP != 0},
+		{"repeat_penalty", dp.RepeatPenalty, dp.RepeatPenalty != 0},
+		{"repeat_last_n", dp.RepeatLastN, dp.RepeatLastN != 0},
+		{"presence_penalty", dp.PresencePenalty, dp.PresencePenalty != 0},
+		{"frequency_penalty", dp.FrequencyPenalty, dp.FrequencyPenalty != 0},
+	}
+	out, cloned := d, false
+	for _, f := range defaults {
+		if _, ok := d[f.key]; ok || !f.set {
+			continue
+		}
+		if !cloned {
+			out, cloned = maps.Clone(d), true
+		}
+		out[f.key] = f.val
+	}
+	return out
+}
+
+// thinking reports whether the reply may reason first.
+func (b *Backend) thinking(d model.D) bool {
+	switch v := d["enable_thinking"].(type) {
+	case bool:
+		return v
+	case string:
+		return v == model.ThinkingEnabled
+	}
+	if t := b.cfg.DefaultParams.Thinking; t != "" {
+		return t == model.ThinkingEnabled
+	}
+	return model.DefEnableThinking == model.ThinkingEnabled
 }
 
 func (b *Backend) responseModelID() string {
@@ -275,39 +372,6 @@ func usageFor(prompt, completion int, firstToken, total time.Duration) model.Usa
 	}
 
 	return u
-}
-
-func delta(id, object, modelID, text string) model.ChatResponse {
-	return model.ChatResponse{
-		ID:                id,
-		Object:            object,
-		Created:           time.Now().Unix(),
-		Model:             modelID,
-		SystemFingerprint: "fp_kronk",
-		Choices: []model.Choice{{
-			Delta: &model.ResponseMessage{Role: model.RoleAssistant, Content: text},
-		}},
-	}
-}
-
-func finalResponse(id, object, modelID, content, finish string, withUsage bool, u model.Usage) model.ChatResponse {
-	resp := model.ChatResponse{
-		ID:                id,
-		Object:            object,
-		Created:           time.Now().Unix(),
-		Model:             modelID,
-		SystemFingerprint: "fp_kronk",
-		Choices: []model.Choice{{
-			Message:         &model.ResponseMessage{Role: model.RoleAssistant, Content: content},
-			Delta:           &model.ResponseMessage{},
-			FinishReasonPtr: &finish,
-		}},
-	}
-	if withUsage {
-		resp.Usage = &u
-	}
-
-	return resp
 }
 
 // =============================================================================

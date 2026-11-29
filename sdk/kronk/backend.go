@@ -2,6 +2,8 @@ package kronk
 
 import (
 	"context"
+	"fmt"
+	"sync"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 )
@@ -57,4 +59,48 @@ func loadLlamaCpp(ctx context.Context, cfg model.Config) (Backend, error) {
 	}
 
 	return mdl, nil
+}
+
+// llamaCppBackend is the name Config.Backend may give llama.cpp explicitly.
+const llamaCppBackend = "llama.cpp"
+
+var backends = struct {
+	sync.RWMutex
+	load map[string]BackendLoader
+}{load: map[string]BackendLoader{}}
+
+// RegisterBackend makes load available under name to every model whose
+// Config.Backend names it, so a program that links in another engine can
+// serve some of its models on it. It is meant for an engine package's init.
+// It panics on an empty or taken name, or a nil loader.
+func RegisterBackend(name string, load BackendLoader) {
+	if name == "" || name == llamaCppBackend || load == nil {
+		panic(fmt.Sprintf("kronk: register backend %q: an empty or reserved name, or a nil loader", name))
+	}
+
+	backends.Lock()
+	defer backends.Unlock()
+
+	if _, ok := backends.load[name]; ok {
+		panic(fmt.Sprintf("kronk: register backend %q: already registered", name))
+	}
+	backends.load[name] = load
+}
+
+// registeredBackend is the loader Config.Backend names: nil for llama.cpp,
+// an error for a name nothing registered.
+func registeredBackend(name string) (BackendLoader, error) {
+	if name == "" || name == llamaCppBackend {
+		return nil, nil
+	}
+
+	backends.RLock()
+	defer backends.RUnlock()
+
+	load, ok := backends.load[name]
+	if !ok {
+		return nil, fmt.Errorf("backend %q is not built into this program", name)
+	}
+
+	return load, nil
 }

@@ -53,7 +53,10 @@ func parityPair(t *testing.T) (*kronk.Kronk, *kronk.Kronk) {
 			model.WithModelFiles([]string{path}),
 			model.WithContextWindow(parityWindow),
 			model.WithNSeqMax(1),
-			model.WithNGpuLayers(0),
+			// Kronk inverts llama.cpp's convention: -1 is no layers on the
+			// GPU (0, the default, is all of them). The reference runs on
+			// the CPU so it never competes with goinfer for the device.
+			model.WithNGpuLayers(-1),
 		}
 
 		ctx := context.Background()
@@ -75,6 +78,9 @@ func greedy(messages []model.D, extra model.D) model.D {
 		"messages":    messages,
 		"temperature": 0,
 		"max_tokens":  48,
+		// The goinfer backend always renders a reasoning model's template
+		// in non-thinking mode; the llama.cpp backend is asked to match.
+		"enable_thinking": false,
 	}
 	for k, v := range extra {
 		d[k] = v
@@ -162,55 +168,99 @@ func TestParity_greedyChat(t *testing.T) {
 	}
 }
 
-func TestParity_maxTokens(t *testing.T) {
-	llama, gi := parityPair(t)
+// compareGreedy runs d on both backends and requires the same content, or a
+// divergence at a near-tie (see nearTie). It returns both responses and
+// whether the content was identical.
+func compareGreedy(t *testing.T, llama, gi *kronk.Kronk, d func() model.D) (model.ChatResponse, model.ChatResponse, bool) {
+	t.Helper()
 
-	d := greedy(user("Count from one to fifty in words, separated by spaces."), model.D{"max_tokens": 8})
+	ld := d()
+	ld["logprobs"] = true
+	ld["top_logprobs"] = 5
 
-	want, err := llama.Chat(t.Context(), d)
+	want, err := llama.Chat(t.Context(), ld)
 	if err != nil {
 		t.Fatalf("llama.cpp: %v", err)
 	}
-	got, err := gi.Chat(t.Context(), greedy(user("Count from one to fifty in words, separated by spaces."), model.D{"max_tokens": 8}))
+	got, err := gi.Chat(t.Context(), d())
 	if err != nil {
 		t.Fatalf("goinfer: %v", err)
 	}
 
 	wantText, wantFinish := content(t, want)
 	gotText, gotFinish := content(t, got)
-	if gotText != wantText || gotFinish != wantFinish {
-		t.Errorf("llama.cpp %q (%s), goinfer %q (%s)", wantText, wantFinish, gotText, gotFinish)
+	t.Logf("llama.cpp %q (%s)", wantText, wantFinish)
+	t.Logf("goinfer   %q (%s)", gotText, gotFinish)
+
+	if gotText == wantText {
+		if gotFinish != wantFinish {
+			t.Errorf("finish reason: llama.cpp %q, goinfer %q", wantFinish, gotFinish)
+		}
+		return want, got, true
 	}
-	if gotFinish != model.FinishReasonLength {
-		t.Errorf("goinfer finish reason: got %q, want %q", gotFinish, model.FinishReasonLength)
+
+	if why := nearTie(want, gotText); why != "" {
+		t.Errorf("content differs, and not at a near-tie: %s", why)
+	} else {
+		t.Logf("diverged at a near-tie, allowed")
+	}
+
+	return want, got, false
+}
+
+func TestParity_maxTokens(t *testing.T) {
+	llama, gi := parityPair(t)
+
+	d := func() model.D {
+		return greedy(user("Count from one to fifty in words, separated by spaces."), model.D{"max_tokens": 8})
+	}
+
+	_, got, _ := compareGreedy(t, llama, gi, d)
+
+	if _, finish := content(t, got); finish != model.FinishReasonLength {
+		t.Errorf("goinfer finish reason: got %q, want %q", finish, model.FinishReasonLength)
+	}
+	if got.Usage.CompletionTokens != 8 {
+		t.Errorf("goinfer completion tokens: got %d, want 8", got.Usage.CompletionTokens)
 	}
 }
 
 func TestParity_stopString(t *testing.T) {
 	llama, gi := parityPair(t)
 
-	extra := model.D{"stop": []any{"four"}}
 	msgs := user("Count from one to ten in words, separated by spaces.")
 
-	want, err := llama.Chat(t.Context(), greedy(msgs, extra))
-	if err != nil {
-		t.Fatalf("llama.cpp: %v", err)
-	}
-	got, err := gi.Chat(t.Context(), greedy(msgs, extra))
+	// The stop string is a word from goinfer's own unstopped answer, so the
+	// stop is certain to be reached whatever the model says.
+	free, err := gi.Chat(t.Context(), greedy(msgs, nil))
 	if err != nil {
 		t.Fatalf("goinfer: %v", err)
 	}
-
-	wantText, wantFinish := content(t, want)
-	gotText, gotFinish := content(t, got)
-	t.Logf("llama.cpp %q (%s), goinfer %q (%s)", wantText, wantFinish, gotText, gotFinish)
-
-	if strings.Contains(gotText, "four") {
-		t.Errorf("goinfer content contains the stop string: %q", gotText)
+	freeText, _ := content(t, free)
+	words := strings.Fields(freeText)
+	if len(words) < 3 {
+		t.Fatalf("goinfer's answer is too short to pick a stop word from: %q", freeText)
 	}
-	if gotText != wantText || gotFinish != wantFinish {
-		t.Errorf("llama.cpp %q (%s), goinfer %q (%s)", wantText, wantFinish, gotText, gotFinish)
+	stop := words[len(words)/2]
+	wantPrefix := freeText[:strings.Index(freeText, stop)]
+
+	extra := model.D{"stop": []any{stop}}
+	stopped, err := gi.Chat(t.Context(), greedy(msgs, extra))
+	if err != nil {
+		t.Fatalf("goinfer with stop %q: %v", stop, err)
 	}
+	stoppedText, finish := content(t, stopped)
+	t.Logf("stop %q: goinfer %q (%s)", stop, stoppedText, finish)
+
+	if stoppedText != wantPrefix {
+		t.Errorf("stopped content: got %q, want the text before %q, %q", stoppedText, stop, wantPrefix)
+	}
+	if finish != model.FinishReasonStop {
+		t.Errorf("finish reason: got %q, want %q", finish, model.FinishReasonStop)
+	}
+
+	// And llama.cpp, given the same stop, agrees (or parts at a near-tie).
+	compareGreedy(t, llama, gi, func() model.D { return greedy(msgs, extra) })
 }
 
 func TestParity_streamingMatchesChat(t *testing.T) {

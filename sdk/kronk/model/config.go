@@ -159,6 +159,15 @@ type AdapterConfig struct {
 // kronk.New preserves the enabled state for diagnostics without repeating the
 // hardware analysis.
 //
+// Backend names the inference engine that runs the model. Empty (or
+// "llama.cpp") is llama.cpp. Any other name must have been registered with
+// kronk.RegisterBackend by the running program, or the load fails. Settings
+// llama.cpp alone reads (cache types, batch sizes, placement) do not apply to
+// another engine, and auto-tune does not run for it.
+//
+// BackendOptions are settings for the named Backend, which defines their keys.
+// llama.cpp reads none.
+//
 // BasePath sets the root for automatic chat-template discovery in <BasePath>/jinja.
 // When empty, KRONK_BASE_PATH is used, falling back to ~/.kronk. An explicit
 // path takes precedence over the environment and does not search other roots.
@@ -413,6 +422,8 @@ type Config struct {
 	PtrAdmissionTimeout                *time.Duration
 	AutoTune                           bool
 	AutoTuned                          bool
+	Backend                            string
+	BackendOptions                     map[string]string
 	BasePath                           string
 	PtrCacheMinTokens                  *int
 	CacheTypeK                         GGMLType

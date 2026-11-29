@@ -437,6 +437,12 @@ func MergeModelConfig(dst *ModelConfig, src ModelConfig) {
 	if src.Template != "" {
 		dst.Template = src.Template
 	}
+	if src.Backend != "" {
+		dst.Backend = src.Backend
+	}
+	if len(src.BackendOptions) > 0 {
+		dst.BackendOptions = maps.Clone(src.BackendOptions)
+	}
 	if len(src.ChatTemplateKwargs) > 0 {
 		merged := model.D(dst.ChatTemplateKwargs).Clone()
 		if merged == nil {
