@@ -14,7 +14,7 @@ import (
 // for generation limits, and [model.SpeechResponse] for output details.
 // Reaching the frame limit returns [model.ErrSpeechLimit].
 func (krn *Kronk) Speech(ctx context.Context, req model.SpeechRequest) (model.SpeechResponse, error) {
-	call := func(m *model.Model) (model.SpeechResponse, error) {
+	call := func(m Backend) (model.SpeechResponse, error) {
 		return m.Speech(ctx, req)
 	}
 	return nonStreaming(ctx, krn, call)

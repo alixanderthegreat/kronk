@@ -16,7 +16,7 @@ func (krn *Kronk) Decision(ctx context.Context, req model.DecisionRequest) (mode
 		return model.DecisionResponse{}, fmt.Errorf("decision: protocol was not detected for model %q; configure model.WithDecisionProtocol(...) with the model's protocol", krn.ModelID())
 	}
 
-	call := func(m *model.Model) (model.DecisionResponse, error) {
+	call := func(m Backend) (model.DecisionResponse, error) {
 		return m.Decision(ctx, req)
 	}
 

@@ -413,6 +413,24 @@ func TestAdjustQueueDepthDefault(t *testing.T) {
 	}
 }
 
+func TestAdmissionDefaults(t *testing.T) {
+	cfg := AdmissionDefaults(Config{})
+	if got := cfg.QueueDepth(); got != DefaultQueueDepth {
+		t.Errorf("unset QueueDepth: got %d, want %d", got, DefaultQueueDepth)
+	}
+	if got := cfg.AdmissionTimeout(); got != defaultAdmissionTimeout {
+		t.Errorf("unset AdmissionTimeout: got %v, want %v", got, defaultAdmissionTimeout)
+	}
+
+	set := AdmissionDefaults(NewConfig(WithQueueDepth(5), WithAdmissionTimeout(time.Second)))
+	if got := set.QueueDepth(); got != 5 {
+		t.Errorf("set QueueDepth: got %d, want 5", got)
+	}
+	if got := set.AdmissionTimeout(); got != time.Second {
+		t.Errorf("set AdmissionTimeout: got %v, want 1s", got)
+	}
+}
+
 func TestAdjustIMCSessionCapacity(t *testing.T) {
 	tests := []struct {
 		name   string

@@ -4,13 +4,11 @@ import (
 	"context"
 	"fmt"
 	"time"
-
-	"github.com/ardanlabs/kronk/sdk/kronk/model"
 )
 
 const streamChBuffer = 32
 
-type nonStreamingFunc[T any] func(llama *model.Model) (T, error)
+type nonStreamingFunc[T any] func(b Backend) (T, error)
 
 func nonStreaming[T any](ctx context.Context, krn *Kronk, f nonStreamingFunc[T]) (T, error) {
 	var zero T
@@ -26,7 +24,7 @@ func nonStreaming[T any](ctx context.Context, krn *Kronk, f nonStreamingFunc[T])
 
 // =============================================================================
 
-type streamingFunc[T any] func(llama *model.Model) (<-chan T, error)
+type streamingFunc[T any] func(b Backend) (<-chan T, error)
 type errorFunc[T any] func(err error) T
 
 func streaming[T any](ctx context.Context, krn *Kronk, f streamingFunc[T], ef errorFunc[T]) (<-chan T, error) {

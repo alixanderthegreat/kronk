@@ -5,15 +5,13 @@ import (
 	"errors"
 	"fmt"
 	"time"
-
-	"github.com/ardanlabs/kronk/sdk/kronk/model"
 )
 
 // ErrAdmissionTimeout indicates that a request could not obtain an admission
 // permit within the configured admission timeout.
 var ErrAdmissionTimeout = errors.New("admission timeout")
 
-func (krn *Kronk) acquireAdmission(ctx context.Context) (*model.Model, error) {
+func (krn *Kronk) acquireAdmission(ctx context.Context) (Backend, error) {
 	started := time.Now()
 	if krn.cfg.Log != nil {
 		krn.cfg.Log(ctx, "request-lifecycle",

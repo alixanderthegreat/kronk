@@ -26,7 +26,7 @@ func (krn *Kronk) Rerank(ctx context.Context, d model.D) (model.RerankResponse, 
 		return model.RerankResponse{}, fmt.Errorf("rerank: model doesn't support reranking")
 	}
 
-	f := func(m *model.Model) (model.RerankResponse, error) {
+	f := func(m Backend) (model.RerankResponse, error) {
 		return m.Rerank(ctx, d)
 	}
 

@@ -25,7 +25,7 @@ const Version = "1.33.4-rc"
 // Kronk provides a concurrently safe api for using llama.cpp to access models.
 type Kronk struct {
 	cfg           model.Config
-	model         *model.Model
+	model         Backend
 	admissionCh   chan struct{}
 	activeStreams atomic.Int32
 	shutdown      sync.Mutex
@@ -56,15 +56,32 @@ func NewWithContext(ctx context.Context, opts ...model.Option) (*Kronk, error) {
 		cfg = AutoTuneConfig(ctx, cfg)
 	}
 
-	// -------------------------------------------------------------------------
+	return newKronk(ctx, cfg, loadLlamaCpp)
+}
 
-	mdl, err := model.NewModel(ctx, cfg)
+// NewWithBackend provides the ability to use models in a concurrently safe
+// way on a backend other than llama.cpp. The loader is given the configuration
+// built from opts and returns the loaded backend. Init isn't required, since
+// llama.cpp isn't used, and auto-tune doesn't run, since it analyzes the model
+// for llama.cpp.
+func NewWithBackend(ctx context.Context, load BackendLoader, opts ...model.Option) (*Kronk, error) {
+	if load == nil {
+		return nil, fmt.Errorf("new-with-backend: no backend loader")
+	}
+
+	return newKronk(ctx, model.NewConfig(opts...), load)
+}
+
+func newKronk(ctx context.Context, cfg model.Config, load BackendLoader) (*Kronk, error) {
+	mdl, err := load(ctx, cfg)
 	if err != nil {
 		return nil, err
 	}
 
 	mi := mdl.ModelInfo()
-	adjustedCfg := mdl.Config()
+
+	// Admission is Kronk's, so its defaults are too, whichever backend loaded.
+	adjustedCfg := model.AdmissionDefaults(mdl.Config())
 
 	// -------------------------------------------------------------------------
 	// Embed/rerank models cap concurrent admissions at NSeqMax. Their model
@@ -117,7 +134,17 @@ func (krn *Kronk) ModelConfig() model.Config {
 
 // SystemInfo returns system information.
 func (krn *Kronk) SystemInfo() map[string]string {
+	if si, ok := krn.model.(systemInfoer); ok {
+		return si.SystemInfo()
+	}
+
 	result := make(map[string]string)
+
+	// A backend loaded by NewWithBackend may run without llama.cpp's
+	// libraries, which PrintSystemInfo needs.
+	if !Initialized() {
+		return result
+	}
 
 	for part := range strings.SplitSeq(llama.PrintSystemInfo(), "|") {
 		part = strings.TrimSpace(part)

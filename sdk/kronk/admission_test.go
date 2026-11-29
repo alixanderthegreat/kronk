@@ -254,7 +254,7 @@ func TestStreamingStartupErrorReleasesAdmission(t *testing.T) {
 		admissionCh: make(chan struct{}, 1),
 	}
 
-	f := func(*model.Model) (<-chan model.ChatResponse, error) {
+	f := func(Backend) (<-chan model.ChatResponse, error) {
 		return nil, wantErr
 	}
 	ef := func(err error) model.ChatResponse {
