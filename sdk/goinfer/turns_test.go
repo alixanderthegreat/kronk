@@ -21,13 +21,18 @@ import (
 // the previous turn's processed prefix answers later turns in about the time
 // of the new tokens, one that doesn't in the time of the whole prompt.
 //
-//	KRONK_TURNS_MODEL=model.gguf [KRONK_TURNS_SYSTEM_WORDS=3000] [KRONK_TURNS=4]
+// KRONK_TURNS_THINKING=1 runs the conversation with thinking on, where a
+// thinking template's generation tail is the start of the reply the next turn
+// renders back, so the next turn keeps the whole prompt.
+//
+//	KRONK_TURNS_MODEL=model.gguf [KRONK_TURNS_SYSTEM_WORDS=3000] [KRONK_TURNS=4] [KRONK_TURNS_THINKING=1]
 func TestTurns_prefixReuse(t *testing.T) {
 	path := os.Getenv("KRONK_TURNS_MODEL")
 	if path == "" {
 		t.Skip("KRONK_TURNS_MODEL is not set")
 	}
 	words, turns := envInt("KRONK_TURNS_SYSTEM_WORDS", 3000), envInt("KRONK_TURNS", 4)
+	thinking := os.Getenv("KRONK_TURNS_THINKING") == "1"
 
 	start := time.Now()
 	krn, err := kronk.NewWithBackend(t.Context(), Load,
@@ -55,7 +60,7 @@ func TestTurns_prefixReuse(t *testing.T) {
 	asks := []string{"Say hello in five words.", "Now name a prime number.", "Name a colour.", "Name a city.", "Name a fruit.", "Name an animal."}
 	for turn := range turns {
 		msgs = append(msgs, model.D{"role": "user", "content": asks[turn%len(asks)]})
-		d := model.D{"messages": msgs, "tools": tools, "temperature": 0, "max_tokens": 48, "enable_thinking": false}
+		d := model.D{"messages": msgs, "tools": tools, "temperature": 0, "max_tokens": 48, "enable_thinking": thinking}
 
 		resp, err := krn.Chat(t.Context(), d)
 		if err != nil {

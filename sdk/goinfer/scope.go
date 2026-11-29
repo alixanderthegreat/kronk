@@ -42,9 +42,7 @@ func (b *Backend) kvScope(d model.D, ids []int) decoder.KVScope {
 		model.D{"role": model.RoleAssistant, "content": turnProbe},
 		model.D{"role": model.RoleUser, "content": turnProbe})
 	if nids, ok := b.renderIDs(d, next); ok {
-		if k := commonPrefix(ids, nids); k < len(ids) {
-			sc.Keep = k
-		}
+		sc.Keep = keepOf(ids, nids)
 	}
 
 	first := slices.IndexFunc(msgs, func(m model.D) bool { return m["role"] != "system" })
@@ -56,6 +54,20 @@ func (b *Backend) kvScope(d model.D, ids []int) decoder.KVScope {
 	}
 
 	return sc
+}
+
+// keepOf is Keep for a prompt of ids whose next turn renders as nids: the
+// tokens the two share. When the next turn keeps the whole prompt, as a
+// thinking template does (its generation tail, "<think>\n", is where the reply
+// it renders back starts), everything but the last token is kept: the pass
+// that reads the last token gives this turn its logits, and goinfer saves
+// recurrent state only before a prompt's final pass.
+func keepOf(ids, nids []int) int {
+	k := commonPrefix(ids, nids)
+	if k == len(ids) {
+		return max(k-1, 0)
+	}
+	return k
 }
 
 // boundaryBefore is how many leading tokens of ids come before message i's
