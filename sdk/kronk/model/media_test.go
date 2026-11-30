@@ -437,3 +437,35 @@ func openAIMediaMessage(text string, media string) D {
 		},
 	}
 }
+
+// TestBase64TextOutsideUserMessagesIsText: a tool result that is a JPEG's base64
+// (here the first 100 characters of one, as `head -c 100` prints them) is text
+// the model reads, not an image: only a user message's content is Form1.
+func TestBase64TextOutsideUserMessagesIsText(t *testing.T) {
+	const jpegHead = "/9j/4AAQSkZJRgABAQEASABIAAD/4SQARXhpZgAASUkqAAgAAAAJAA8BAgAGAAAAegAAABABAgAVAAAAgAAAABIBAwABAAAAAQAA"
+	for _, role := range []string{"tool", "assistant", "system"} {
+		d := D{
+			"messages": DocumentArray(
+				D{"role": "user", "content": "show me the file's start"},
+				D{"role": role, "content": jpegHead, "tool_call_id": "call_1"},
+			),
+		}
+		mediaType, _, _, err := detectMediaContent(d)
+		if err != nil {
+			t.Fatalf("%s: detect-media: %s", role, err)
+		}
+		if mediaType != MediaTypeNone {
+			t.Errorf("%s: base64 text detected as media %v", role, mediaType)
+		}
+		d = convertPlainBase64ToBytes(d)
+		if got := d["messages"].([]D)[1]["content"]; got != jpegHead {
+			t.Errorf("%s: content became %T, want the text unchanged", role, got)
+		}
+	}
+
+	// The same text as a user's message is still Form1.
+	d := D{"messages": DocumentArray(D{"role": "user", "content": jpegHead})}
+	if mediaType, _, _, _ := detectMediaContent(d); mediaType != MediaTypeVision {
+		t.Errorf("user: got %v, want MediaTypeVision", mediaType)
+	}
+}
