@@ -16,6 +16,7 @@ type request struct {
 	maxTokens    int
 	stops        []string
 	includeUsage bool
+	vl           *vlTurn // an image turn's input (vision.go); nil for text
 }
 
 // refusedKeys are request keys that change what the model must produce. This

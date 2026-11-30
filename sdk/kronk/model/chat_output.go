@@ -36,6 +36,44 @@ func PrepareTextDocument(d D, kwargsDefaults D) (D, error) {
 	return deserializeToolCallArguments((*Model)(nil).prepareTextContext(d)), nil
 }
 
+// PrepareMediaDocument is PrepareTextDocument for a request that may carry
+// media. A message whose content holds image_url, video_url or input_audio
+// parts, or a raw or base64 media payload, keeps its media as the llama.cpp
+// backend normalizes it: its content is a string, the media's bytes, or a []any
+// of strings and []byte in order. hasMedia reports whether any message carries
+// media; without media the document is PrepareTextDocument's. It returns a copy
+// and leaves d unchanged.
+func PrepareMediaDocument(d D, kwargsDefaults D) (doc D, hasMedia bool, err error) {
+	mediaType, isOpenAIFormat, msgs, err := detectMediaContent(d)
+	if err != nil {
+		return nil, false, err
+	}
+	if mediaType == MediaTypeNone {
+		doc, err := PrepareTextDocument(d, kwargsDefaults)
+		return doc, false, err
+	}
+
+	d = d.Clone()
+	if err := normalizeChatTemplateKwargs(d, kwargsDefaults); err != nil {
+		return nil, false, err
+	}
+	if err := ValidateChatRequest(d); err != nil {
+		return nil, false, err
+	}
+	applyToolChoice(d)
+
+	switch {
+	case isOpenAIFormat:
+		if d, err = toMediaMessage(d, msgs); err != nil {
+			return nil, false, err
+		}
+	default:
+		d = convertPlainBase64ToBytes(d)
+	}
+
+	return deserializeToolCallArguments(d), true, nil
+}
+
 // ChatOutput turns the text a backend decodes for one chat request into the
 // responses the llama.cpp engine would send for it. The model family's parser
 // splits reasoning, answer and tool-call output; tool calls are parsed and
