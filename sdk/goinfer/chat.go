@@ -61,9 +61,15 @@ func (b *Backend) ChatStreaming(ctx context.Context, d model.D) (<-chan model.Ch
 }
 
 func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan model.ChatResponse, error) {
-	d, err := model.PrepareTextDocument(d, b.cfg.ChatTemplateKwargs)
+	d, hasMedia, err := model.PrepareMediaDocument(d, b.cfg.ChatTemplateKwargs)
 	if err != nil {
 		return nil, err
+	}
+	var images [][]byte
+	if hasMedia {
+		if d, images, err = imageDocument(d); err != nil {
+			return nil, err
+		}
 	}
 
 	req, err := parseRequest(b.withSamplingDefaults(d), b.window)
@@ -75,10 +81,20 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	if err != nil {
 		return nil, err
 	}
+	if len(images) > 0 {
+		if prompt, req.vl, err = b.imagePrompt(prompt, images); err != nil {
+			return nil, err
+		}
+	}
 
 	ids, err := b.tok.Encode(prompt, b.addBOS)
 	if err != nil {
 		return nil, fmt.Errorf("goinfer: tokenize prompt: %w", err)
+	}
+	if req.vl != nil {
+		if err := req.vl.place(ids); err != nil {
+			return nil, err
+		}
 	}
 	if len(ids) >= b.window {
 		return nil, fmt.Errorf("goinfer: the prompt is %d tokens, the context window %d", len(ids), b.window)
@@ -154,9 +170,20 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	if b.session != nil {
 		generate = b.session.Generate
 	}
-	tokens, gen := b.speculate(genCtx, prompt, req)
-	if tokens == nil {
-		tokens, gen = generate(genCtx, prompt, req.maxTokens, req.sampling)
+	var (
+		tokens <-chan int
+		gen    *decoder.Generation
+	)
+	switch {
+	case req.vl != nil:
+		v := req.vl
+		tokens, gen = b.mdl.GenerateQwenVLDeepstackSpans(genCtx, prompt, v.spans, v.features, v.grids, v.merge, v.imageToken,
+			req.maxTokens, req.sampling)
+	default:
+		tokens, gen = b.speculate(genCtx, prompt, req)
+		if tokens == nil {
+			tokens, gen = generate(genCtx, prompt, req.maxTokens, req.sampling)
+		}
 	}
 
 	stream := b.tok.NewStream()

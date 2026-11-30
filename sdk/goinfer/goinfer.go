@@ -47,6 +47,12 @@
 //     is unchanged token for token, and sampled output keeps its
 //     distribution. A greedy request with penalties decodes as before. A
 //     model it can't attach to fails the load.
+//   - GOINFER_VISION_DEVICE: where a model's vision tower (its mmproj) runs:
+//     "cuda" by default on a CUDA model, else the CPU; "cpu" keeps it there.
+//   - GOINFER_VISION_MAX_PIXELS: the area an image is resized to at most
+//     before the tower (default 2097152, a 1920x1080 screenshot at full
+//     size; 0 is the model family's own budget). Each 32x32 pixels is one
+//     image token in the prompt.
 //
 // Any other option naming one of goinfer's knobs (GOINFER_CUDA_SPLIT, say)
 // is passed to it over the environment's value; see goinfer's
@@ -71,6 +77,7 @@ import (
 	"github.com/townsendmerino/goinfer/chat"
 	"github.com/townsendmerino/goinfer/decoder"
 	"github.com/townsendmerino/goinfer/decoder/mtp"
+	"github.com/townsendmerino/goinfer/multimodal"
 	"github.com/townsendmerino/goinfer/tokenizer"
 )
 
@@ -80,6 +87,11 @@ import (
 const defaultKVHostBytes = 4 << 30
 
 // defaultMTPDepth is how many tokens the MTP head drafts per verify when
+// defaultVisionMaxPixels is the image area cap when GOINFER_VISION_MAX_PIXELS
+// is unset: a 1920x1080 screenshot keeps its pixels, a phone photo is scaled
+// to about 2,000 image tokens.
+const defaultVisionMaxPixels = 2 << 20
+
 // GOINFER_MTP_DEPTH is unset: the fastest depth measured on Qwen3.5-27B.
 const defaultMTPDepth = 3
 
@@ -89,23 +101,31 @@ const defaultContextWindow = 8192
 
 // Backend is a model loaded on goinfer.
 type Backend struct {
-	cfg      model.Config
-	info     model.ModelInfo
-	mdl      *decoder.Model
-	tok      *tokenizer.Tokenizer
-	tmpl     *jinja.Template
-	parser   model.Parser // splits reasoning, answer and tool calls; nil treats all output as answer
-	addBOS   bool
-	bosText  string
-	eosText  string
-	stopIDs  []int
-	window   int
-	engine   string
-	mu       sync.Mutex         // one generation at a time
-	session  *decoder.Session   // CPU only: prefix reuse across turns; nil on a GPU
-	spec     *decoder.BlockSpec // GOINFER_MTP: the MTP head's speculative decoder; nil when off
-	closeErr error
-	closed   bool
+	cfg     model.Config
+	info    model.ModelInfo
+	mdl     *decoder.Model
+	tok     *tokenizer.Tokenizer
+	tmpl    *jinja.Template
+	parser  model.Parser // splits reasoning, answer and tool calls; nil treats all output as answer
+	addBOS  bool
+	bosText string
+	eosText string
+	stopIDs []int
+	window  int
+	engine  string
+	mu      sync.Mutex         // one generation at a time
+	session *decoder.Session   // CPU only: prefix reuse across turns; nil on a GPU
+	spec    *decoder.BlockSpec // GOINFER_MTP: the MTP head's speculative decoder; nil when off
+	// projFile is the model's mmproj (Config.ProjFile), "" when it has none; its
+	// Qwen vision tower is loaded on the first image (loadVision, vision.go).
+	projFile   string
+	visionDev  string // GOINFER_VISION_DEVICE resolved: "" is the CPU
+	visionPx   int    // GOINFER_VISION_MAX_PIXELS resolved: 0 is the family's budget
+	visionOnce sync.Once
+	vision     *multimodal.QwenVision
+	visionErr  error
+	closeErr   error
+	closed     bool
 }
 
 var _ kronk.Backend = (*Backend)(nil)
@@ -138,8 +158,9 @@ func load(cfg model.Config) (*Backend, error) {
 	if len(cfg.ModelFiles) != 1 {
 		return nil, fmt.Errorf("goinfer: load: want one model file, got %d: %w", len(cfg.ModelFiles), errors.ErrUnsupported)
 	}
-	// A vision projector isn't loaded: the model serves text, and a request
-	// carrying media is refused (parseRequest).
+	// The vision projector is goinfer's to load, on the first image (vision.go);
+	// the config handed on below names none.
+	projFile := cfg.ProjFile
 	cfg.ProjFile = ""
 
 	path := cfg.ModelFiles[0]
@@ -220,19 +241,35 @@ func load(cfg model.Config) (*Backend, error) {
 		opts.Knobs = &knobs
 	}
 
+	visionPx := defaultVisionMaxPixels
+	if v := setting(cfg, "GOINFER_VISION_MAX_PIXELS"); v != "" {
+		if visionPx, err = strconv.Atoi(v); err != nil || visionPx < 0 {
+			return nil, fmt.Errorf("goinfer: load: GOINFER_VISION_MAX_PIXELS=%q: want a pixel count, or 0 for the model's own budget", v)
+		}
+	}
+
 	mdl, err := decoder.Load(path, opts)
 	if err != nil {
 		return nil, fmt.Errorf("goinfer: load: backend %q: %w", engine, err)
 	}
 
 	b := Backend{
-		cfg:    cfg,
-		mdl:    mdl,
-		tok:    tok,
-		tmpl:   tmpl,
-		addBOS: meta["tokenizer.ggml.add_bos_token"] == "true",
-		window: window,
-		engine: mdl.EffectiveBackend(),
+		cfg:      cfg,
+		mdl:      mdl,
+		tok:      tok,
+		tmpl:     tmpl,
+		addBOS:   meta["tokenizer.ggml.add_bos_token"] == "true",
+		window:   window,
+		engine:   mdl.EffectiveBackend(),
+		projFile: projFile,
+		visionPx: visionPx,
+	}
+	switch dev := setting(cfg, "GOINFER_VISION_DEVICE"); {
+	case dev == "cpu":
+	case dev != "":
+		b.visionDev = dev
+	case b.engine == "cuda":
+		b.visionDev = "cuda"
 	}
 	if b.engine == "cpu" {
 		b.session = mdl.NewSession(window)
@@ -430,6 +467,9 @@ func (b *Backend) Unload(ctx context.Context) error {
 	if !b.closed {
 		b.closed = true
 		b.closeErr = b.mdl.Close()
+		if b.vision != nil {
+			b.closeErr = errors.Join(b.closeErr, b.vision.Close())
+		}
 	}
 
 	return b.closeErr
