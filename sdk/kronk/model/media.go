@@ -7,7 +7,7 @@ import (
 )
 
 // detectMediaContent detects if the request contains media data in either:
-// - Form1: Plain base64 string as content (hasMedia=true, isOpenAIFormat=false)
+// - Form1: Plain base64 string as a user message's content (hasMedia=true, isOpenAIFormat=false)
 // - Form2: OpenAI structured format with image_url, video_url, or input_audio (hasMedia=true, isOpenAIFormat=true)
 func detectMediaContent(d D) (mediaType MediaType, isOpenAIFormat bool, msgs chatMessages, err error) {
 	msgs, err = toChatMessages(d)
@@ -37,6 +37,9 @@ func detectMediaContent(d D) (mediaType MediaType, isOpenAIFormat bool, msgs cha
 			}
 
 		case string:
+			if msg.Role != "user" { // plain base64 is media only as a user's message: a tool or reply's text stays text
+				continue
+			}
 			if mt := detectMediaType(content); mt != MediaTypeNone {
 				mediaType = mt
 			}
@@ -48,7 +51,8 @@ func detectMediaContent(d D) (mediaType MediaType, isOpenAIFormat bool, msgs cha
 
 // convertPlainBase64ToBytes converts Form1 plain base64 string content to raw
 // bytes. It uses copy-on-write so only messages containing decodable media are
-// copied.
+// copied. Only a user message's content is Form1: a tool result or a reply that
+// happens to be base64 (a file printed by a command) is text, and is left alone.
 func convertPlainBase64ToBytes(d D) D {
 	msgs, ok := d["messages"].([]D)
 	if !ok {
@@ -58,7 +62,7 @@ func convertPlainBase64ToBytes(d D) D {
 	var copied bool
 	for i, msg := range msgs {
 		content, exists := msg["content"]
-		if !exists {
+		if !exists || msg["role"] != "user" {
 			continue
 		}
 
