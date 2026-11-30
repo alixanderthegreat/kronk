@@ -41,7 +41,9 @@ func (b *Backend) Chat(ctx context.Context, d model.D) (model.ChatResponse, erro
 		return last, errors.New(msg)
 	}
 
-	last.Object = model.ObjectChatTextFinal
+	if last.Object == model.ObjectChatText {
+		last.Object = model.ObjectChatTextFinal
+	}
 	if len(last.Choices) > 0 {
 		last.Choices[0].Delta = nil
 	}
@@ -109,7 +111,7 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	req.includeUsage = req.includeUsage || !streaming
 
 	id := "chatcmpl-" + uuid.New().String()
-	out := model.NewChatOutput(b.parser, d, prompt, id, model.ObjectChatText, b.responseModelID(), streaming)
+	out := model.NewChatOutput(b.parser, d, prompt, id, req.object(), b.responseModelID(), streaming)
 
 	// On a GPU, goinfer reuses what the previous turn left in its KV; the
 	// scope tells it where this turn's successor will part from the prompt.
@@ -130,7 +132,7 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	defer close(ch)
 
 	modelID := b.responseModelID()
-	object := model.ObjectChatText
+	object := req.object()
 
 	send := func(resps ...model.ChatResponse) bool {
 		for _, resp := range resps {

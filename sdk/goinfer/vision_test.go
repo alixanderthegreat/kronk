@@ -61,3 +61,15 @@ func TestVLTurnPlace(t *testing.T) {
 		t.Error("an extra run was accepted")
 	}
 }
+
+// An image turn's chunks carry the media object, as the llama.cpp backend's
+// media path marks them, so a client can tell its images were seen; a text
+// turn's carry the text object.
+func TestRequestObject_mediaForAnImageTurn(t *testing.T) {
+	if got := (request{vl: &vlTurn{}}).object(); got != model.ObjectChatMedia {
+		t.Errorf("an image turn's object is %q, want %q", got, model.ObjectChatMedia)
+	}
+	if got := (request{}).object(); got != model.ObjectChatText {
+		t.Errorf("a text turn's object is %q, want %q", got, model.ObjectChatText)
+	}
+}
