@@ -19,6 +19,17 @@ type request struct {
 	vl           *vlTurn // an image turn's input (vision.go); nil for text
 }
 
+// object is the object every chunk of the reply carries: model.ObjectChatMedia
+// for a turn the model reads images in, as the llama.cpp backend marks its
+// media path, so a client can tell its images were seen; model.ObjectChatText
+// otherwise.
+func (r request) object() string {
+	if r.vl != nil {
+		return model.ObjectChatMedia
+	}
+	return model.ObjectChatText
+}
+
 // refusedKeys are request keys that change what the model must produce. This
 // backend doesn't implement them yet; serving the request without them would
 // answer a different request, so a request that uses one is refused with
