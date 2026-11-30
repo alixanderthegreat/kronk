@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"maps"
+	"os"
 	"time"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
@@ -117,7 +118,7 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	// scope tells it where this turn's successor will part from the prompt.
 	// (On the CPU a Session finds its own shared prefix.)
 	if b.session == nil {
-		ctx = decoder.WithKVScope(ctx, b.kvScope(d, ids))
+		ctx = decoder.WithKVScope(ctx, b.kvScope(d, ids, req.vl))
 	}
 
 	ch := make(chan model.ChatResponse, streamBuffer)
@@ -241,6 +242,9 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 
 	usage := usageFor(len(prompt), generated, firstToken, time.Since(start))
 	usage.PromptTokensDetails.CachedTokens = gen.PrefillReused
+	if req.vl != nil {
+		logImageTurn(len(prompt), len(req.vl.spans), gen, firstToken, generated)
+	}
 
 	err := gen.Err()
 	if stopped && errors.Is(err, context.Canceled) && ctx.Err() == nil {
@@ -438,4 +442,24 @@ func (b *Backend) Tokenize(ctx context.Context, d model.D) (model.TokenizeRespon
 		Model:   b.responseModelID(),
 		Tokens:  len(ids),
 	}, nil
+}
+
+// logImageTurn writes one line per image turn beside goinfer's own on
+// stderr: whether the turn ran on the resident GPU or fell back to the CPU,
+// and why, and what it reused. A fallback costs minutes on a large model, and
+// goinfer reports its reason only on the Generation.
+func logImageTurn(rows, images int, gen *decoder.Generation, firstToken time.Duration, generated int) {
+	path := "resident"
+	if !gen.ImgPrefillResident {
+		path = "CPU"
+	}
+	why := ""
+	if gen.ImgPrefillDecline != "" {
+		why = "; declined: " + gen.ImgPrefillDecline
+	}
+	if gen.CheckpointDeclined != "" {
+		why += "; checkpoint declined: " + gen.CheckpointDeclined
+	}
+	fmt.Fprintf(os.Stderr, "goinfer image turn: %d rows, %d image(s), %s, reused %d (checkpoint at %d, saved %v; slot held %d rows, %d in common); first token %.1f s, %d tokens%s\n",
+		rows, images, path, gen.PrefillReused, gen.CheckpointRestored, gen.CheckpointSaved, gen.PrefillSlot, gen.PrefillMatch, firstToken.Seconds(), generated, why)
 }

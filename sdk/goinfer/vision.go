@@ -151,3 +151,17 @@ func (v *vlTurn) place(ids []int) error {
 	}
 	return nil
 }
+
+// blocks is text with each image's marker replaced by its Qwen image block, as
+// imagePrompt does to the prompt; text unchanged for a nil turn (no images).
+// kvScope's renders of the conversation go through it, so they tokenize as the
+// prompt does past an image.
+func (v *vlTurn) blocks(text string) string {
+	if v == nil {
+		return text
+	}
+	for i, s := range v.spans {
+		text = strings.ReplaceAll(text, imageMarker(i), multimodal.QwenImageBlock(s.Len))
+	}
+	return text
+}

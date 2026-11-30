@@ -1,6 +1,7 @@
 package goinfer
 
 import (
+	"github.com/townsendmerino/goinfer/multimodal"
 	"strings"
 	"testing"
 
@@ -71,5 +72,20 @@ func TestRequestObject_mediaForAnImageTurn(t *testing.T) {
 	}
 	if got := (request{}).object(); got != model.ObjectChatText {
 		t.Errorf("a text turn's object is %q, want %q", got, model.ObjectChatText)
+	}
+}
+
+// blocks puts each image's block where its marker is, as the prompt has it, and
+// leaves a text turn's renders alone.
+func TestVLTurnBlocks(t *testing.T) {
+	v := &vlTurn{spans: []decoder.ImageSpan{{Len: 3}, {Len: 1}}}
+	got := v.blocks("a" + imageMarker(0) + "b" + imageMarker(1) + "c")
+	want := "a" + multimodal.QwenImageBlock(3) + "b" + multimodal.QwenImageBlock(1) + "c"
+	if got != want {
+		t.Errorf("blocks = %q, want %q", got, want)
+	}
+	var none *vlTurn
+	if got := none.blocks("a" + imageMarker(0)); got != "a"+imageMarker(0) {
+		t.Errorf("a nil turn changed its text: %q", got)
 	}
 }

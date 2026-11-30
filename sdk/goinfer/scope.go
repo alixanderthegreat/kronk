@@ -29,8 +29,10 @@ const turnProbe = "\x00kronk turn probe\x00"
 //   - Boundary: the system-and-tools prefix before the first conversation
 //     message, shared by every conversation with the same instructions.
 //
-// A position the renders can't establish is 0, which only costs reuse.
-func (b *Backend) kvScope(d model.D, ids []int) decoder.KVScope {
+// A position the renders can't establish is 0, which only costs reuse. On an
+// image turn (vl) each render's image markers become the image blocks the
+// prompt has, so the renders count in the prompt's own tokens past an image.
+func (b *Backend) kvScope(d model.D, ids []int, vl *vlTurn) decoder.KVScope {
 	msgs, _ := d["messages"].([]model.D)
 	if len(msgs) == 0 {
 		return decoder.KVScope{}
@@ -41,16 +43,16 @@ func (b *Backend) kvScope(d model.D, ids []int) decoder.KVScope {
 	next := append(slices.Clone(msgs),
 		model.D{"role": model.RoleAssistant, "content": turnProbe},
 		model.D{"role": model.RoleUser, "content": turnProbe})
-	if nids, ok := b.renderIDs(d, next); ok {
+	if nids, ok := b.renderIDs(d, next, vl); ok {
 		sc.Keep = keepOf(ids, nids)
 	}
 
 	first := slices.IndexFunc(msgs, func(m model.D) bool { return m["role"] != "system" })
 	if first >= 0 {
-		sc.Boundary = b.boundaryBefore(d, msgs, first, ids)
+		sc.Boundary = b.boundaryBefore(d, msgs, first, ids, vl)
 	}
 	if last := len(msgs) - 1; first >= 0 && last > first {
-		sc.MsgBoundary = b.boundaryBefore(d, msgs, last, ids)
+		sc.MsgBoundary = b.boundaryBefore(d, msgs, last, ids, vl)
 	}
 
 	return sc
@@ -73,7 +75,7 @@ func keepOf(ids, nids []int) int {
 // boundaryBefore is how many leading tokens of ids come before message i's
 // content: the two renders, with i's content as it is and changed at its
 // start, agree up to there. 0 when they don't establish it.
-func (b *Backend) boundaryBefore(d model.D, msgs []model.D, i int, ids []int) int {
+func (b *Backend) boundaryBefore(d model.D, msgs []model.D, i int, ids []int, vl *vlTurn) int {
 	content, ok := msgs[i]["content"].(string)
 	if !ok {
 		return 0
@@ -96,7 +98,7 @@ func (b *Backend) boundaryBefore(d model.D, msgs []model.D, i int, ids []int) in
 	if k == 0 || k == len(a) {
 		return 0
 	}
-	pre, err := b.tok.Encode(a[:k], b.addBOS)
+	pre, err := b.tok.Encode(vl.blocks(a[:k]), b.addBOS)
 	if err != nil || len(pre) == 0 || len(pre) >= len(ids) || !slices.Equal(pre, ids[:len(pre)]) {
 		return 0
 	}
@@ -104,13 +106,14 @@ func (b *Backend) boundaryBefore(d model.D, msgs []model.D, i int, ids []int) in
 	return len(pre)
 }
 
-// renderIDs renders d with msgs in place of its messages and tokenizes it.
-func (b *Backend) renderIDs(d model.D, msgs []model.D) ([]int, bool) {
+// renderIDs renders d with msgs in place of its messages, with an image turn's
+// blocks in place of its markers, and tokenizes it.
+func (b *Backend) renderIDs(d model.D, msgs []model.D, vl *vlTurn) ([]int, bool) {
 	text, err := b.renderPrompt(withMessages(d, msgs))
 	if err != nil {
 		return nil, false
 	}
-	ids, err := b.tok.Encode(text, b.addBOS)
+	ids, err := b.tok.Encode(vl.blocks(text), b.addBOS)
 	if err != nil {
 		return nil, false
 	}
