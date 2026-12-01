@@ -6,6 +6,7 @@ import (
 	"fmt"
 	"maps"
 	"os"
+	"slices"
 	"time"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
@@ -199,6 +200,7 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 		generated  int
 		firstToken time.Duration
 		stopped    bool
+		ids        []int // the tokens generated, for an image turn's parting line
 	)
 
 	emit := func(text string) bool {
@@ -213,6 +215,9 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 			firstToken = time.Since(start)
 		}
 		generated++
+		if req.vl != nil {
+			ids = append(ids, tok)
+		}
 
 		if stopped {
 			continue // drain after a stop string; cancel is on its way
@@ -247,6 +252,10 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	usage.PromptTokensDetails.CachedTokens = gen.PrefillReused
 	if req.vl != nil {
 		logImageTurn(len(prompt), len(req.vl.spans), gen, firstToken, generated)
+		if line := imageParting(b.lastImageTurn, prompt, gen.PrefillReused, gen.PrefillMatch); line != "" {
+			fmt.Fprintln(os.Stderr, line)
+		}
+		b.lastImageTurn = append(slices.Clone(prompt), ids...)
 	}
 
 	err := gen.Err()
@@ -445,6 +454,25 @@ func (b *Backend) Tokenize(ctx context.Context, d model.D) (model.TokenizeRespon
 		Model:   b.responseModelID(),
 		Tokens:  len(ids),
 	}, nil
+}
+
+// imagePartingMin is how far an image turn's reuse may fall short of the rows its prompt has in common with the slot before
+// imageParting reports it: a turn that resumes from its checkpoint falls short by the checkpoint's distance from the last
+// prompt's end, a few rows.
+const imagePartingMin = 64
+
+// imageParting is the line for an image turn that reused far fewer rows than its prompt has in common with goinfer's slot, ""
+// for any other turn: where the prompt parts from the previous image turn's prompt and output as kronk sent and streamed them,
+// and the token ids either side, from each. A parting at goinfer's match means the request changed there; a later one means
+// the slot's record differs from what kronk sent. Ids, not text, so no conversation reaches the log.
+func imageParting(prev, prompt []int, reused, match int) string {
+	if len(prev) == 0 || match-reused < imagePartingMin {
+		return ""
+	}
+	k := commonPrefix(prev, prompt)
+	around := func(ids []int) []int { return ids[max(k-12, 0):min(k+12, len(ids))] }
+	return fmt.Sprintf("goinfer image turn parting: reused %d of %d rows in common with the slot; against the previous image turn (%d rows) this prompt (%d rows) parts at %d; previous %v; this prompt %v",
+		reused, match, len(prev), len(prompt), k, around(prev), around(prompt))
 }
 
 // logImageTurn writes one line per image turn beside goinfer's own on

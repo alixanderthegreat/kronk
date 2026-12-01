@@ -1,6 +1,10 @@
 package goinfer
 
-import "testing"
+import (
+	"slices"
+	"strings"
+	"testing"
+)
 
 func TestKeepOf(t *testing.T) {
 	tests := []struct {
@@ -17,5 +21,27 @@ func TestKeepOf(t *testing.T) {
 		if got := keepOf(tt.ids, tt.nids); got != tt.want {
 			t.Errorf("%s: keepOf = %d, want %d", tt.name, got, tt.want)
 		}
+	}
+}
+
+// TestImageParting: a turn whose reuse falls far short of what it has in common with the slot names where its prompt parts from
+// the previous image turn, with the ids either side; a turn that resumed, and the first image turn, get no line.
+func TestImageParting(t *testing.T) {
+	prev := make([]int, 200)
+	for i := range prev {
+		prev[i] = i
+	}
+	prompt := append(slices.Clone(prev[:120]), 900, 901, 902)
+	if got := imageParting(prev, prompt, 0, 120); !strings.Contains(got, "parts at 120") ||
+		!strings.Contains(got, "previous [108 109 110 111 112 113 114 115 116 117 118 119 120 121 122 123 124 125 126 127 128 129 130 131]") ||
+		!strings.Contains(got, "this prompt [108 109 110 111 112 113 114 115 116 117 118 119 900 901 902]") ||
+		!strings.Contains(got, "reused 0 of 120 rows") {
+		t.Errorf("a miss: %q", got)
+	}
+	if got := imageParting(prev, prompt, 112, 120); got != "" {
+		t.Errorf("a turn that resumed 8 rows short of its match: %q, want no line", got)
+	}
+	if got := imageParting(nil, prompt, 0, 120); got != "" {
+		t.Errorf("the first image turn: %q, want no line", got)
 	}
 }
