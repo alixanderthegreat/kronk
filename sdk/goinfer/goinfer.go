@@ -116,6 +116,9 @@ type Backend struct {
 	mu      sync.Mutex         // one generation at a time
 	session *decoder.Session   // CPU only: prefix reuse across turns; nil on a GPU
 	spec    *decoder.BlockSpec // GOINFER_MTP: the MTP head's speculative decoder; nil when off
+	// lastImageTurn is the last image turn's prompt and the tokens it generated, which the next image turn's parting line
+	// compares its prompt with (imageParting).
+	lastImageTurn []int
 	// projFile is the model's mmproj (Config.ProjFile), "" when it has none; its
 	// Qwen vision tower is loaded on the first image (loadVision, vision.go).
 	projFile   string
