@@ -22,6 +22,48 @@ func Ready() bool {
 	return llamaReady.Load()
 }
 
+// Fallback lists the GPUs without llama.cpp: their index, name, type
+// ("gpu_cuda", ...), backend and hardware type always, and their memory when
+// includeMemory is set. A kronk whose models run on another backend can be
+// built and run without llama.cpp's libraries; it registers one so the pool
+// still sees its cards (RegisterFallback).
+type Fallback func(includeMemory bool) []DeviceInfo
+
+var fallback atomic.Pointer[Fallback]
+
+// RegisterFallback sets the device lister List and Backend use when llama.cpp
+// is not loaded. Without one, they report no devices in that case, as before.
+func RegisterFallback(f Fallback) {
+	fallback.Store(&f)
+}
+
+// listFallback is List without llama.cpp, from the registered Fallback.
+func listFallback(f Fallback, cfg options) Devices {
+	out := Devices{MMapSupported: true}
+	if cfg.includeCPU {
+		cpu := DeviceInfo{Name: "CPU", Description: "CPU", Type: "cpu", HardwareType: "CPU", Backend: "CPU", MMapSupported: true}
+		if cfg.includeMemory {
+			cpu.TotalBytes = SystemRAMBytes()
+			cpu.FreeBytes = cpu.TotalBytes
+		}
+		out.Devices = append(out.Devices, cpu)
+	}
+	for _, d := range f(cfg.includeMemory) {
+		if !strings.HasPrefix(d.Type, "gpu_") {
+			continue
+		}
+		out.Devices = append(out.Devices, d)
+		out.GPUCount++
+		out.GPUTotalBytes += d.TotalBytes
+	}
+	out.SupportsGPUOffload = out.GPUCount > 0
+	out.MaxDevices = uint64(len(out.Devices))
+	if cfg.includeMemory {
+		out.SystemRAMBytes = SystemRAMBytes()
+	}
+	return out
+}
+
 // DeviceInfo provides information about a single compute device.
 type DeviceInfo struct {
 	Index         int    `json:"index"`
@@ -94,8 +136,12 @@ func List(opts ...Option) Devices {
 
 	// llama.cpp functions dereference unresolved FFI bindings when Load has
 	// not succeeded. Preserve the system RAM information that does not depend
-	// on llama.cpp while reporting no backend devices in degraded mode.
+	// on llama.cpp while reporting no backend devices in degraded mode, unless
+	// another backend registered a way to list them.
 	if !Ready() {
+		if f := fallback.Load(); f != nil {
+			return listFallback(*f, cfg)
+		}
 		out := Devices{
 			UnifiedMemory: runtime.GOOS == "darwin" && runtime.GOARCH == "arm64",
 		}
@@ -168,11 +214,15 @@ func List(opts ...Option) Devices {
 
 // Backend reports the ggml backend the loaded libraries execute on, as a Kronk
 // processor name ("cuda", "metal", "rocm", "vulkan", or "cpu" when ggml found
-// no GPU), or "" when Ready is false. Not the bundle name: darwin/arm64 serves
-// cpu and metal from one artifact (yzma pkg/download/resolver.go:202-217).
+// no GPU), or "" when Ready is false and no Fallback is registered. Not the
+// bundle name: darwin/arm64 serves cpu and metal from one artifact (yzma
+// pkg/download/resolver.go:202-217).
 func Backend() string {
 	if !Ready() {
-		return ""
+		if fallback.Load() == nil {
+			return ""
+		}
+		return backendFromDevices(List(WithIncludeMemory(false)).Devices)
 	}
 
 	// Memory stats are a per-device FFI call apiece and are not read here.
