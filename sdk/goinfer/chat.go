@@ -180,8 +180,11 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	switch {
 	case req.vl != nil:
 		v := req.vl
-		tokens, gen = b.mdl.GenerateQwenVLDeepstackSpans(genCtx, prompt, v.spans, v.features, v.grids, v.merge, v.imageToken,
-			req.maxTokens, req.sampling)
+		vlGenerate := b.mdl.GenerateQwenVLDeepstackSpans
+		if b.spec != nil { // GOINFER_MTP: the head drafts an image turn's decode too, when the turn runs on the GPU
+			vlGenerate = b.spec.GenerateQwenVLDeepstackSpans
+		}
+		tokens, gen = vlGenerate(genCtx, prompt, v.spans, v.features, v.grids, v.merge, v.imageToken, req.maxTokens, req.sampling)
 	default:
 		tokens, gen = b.speculate(genCtx, prompt, req)
 		if tokens == nil {
@@ -459,6 +462,9 @@ func logImageTurn(rows, images int, gen *decoder.Generation, firstToken time.Dur
 	}
 	if gen.CheckpointDeclined != "" {
 		why += "; checkpoint declined: " + gen.CheckpointDeclined
+	}
+	if st := gen.Spec; st != nil {
+		why += fmt.Sprintf("; drafted: %d of %d accepted in %d rounds", st.Accepted, st.Drafted, st.Rounds)
 	}
 	fmt.Fprintf(os.Stderr, "goinfer image turn: %d rows, %d image(s), %s, reused %d (checkpoint at %d, saved %v; slot held %d rows, %d in common); first token %.1f s, %d tokens%s\n",
 		rows, images, path, gen.PrefillReused, gen.CheckpointRestored, gen.CheckpointSaved, gen.PrefillSlot, gen.PrefillMatch, firstToken.Seconds(), generated, why)
