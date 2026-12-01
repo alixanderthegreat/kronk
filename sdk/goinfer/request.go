@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strconv"
+	"time"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/townsendmerino/goinfer/decoder"
@@ -16,7 +17,8 @@ type request struct {
 	maxTokens    int
 	stops        []string
 	includeUsage bool
-	vl           *vlTurn // an image turn's input (vision.go); nil for text
+	vl           *vlTurn       // an image turn's input (vision.go); nil for text
+	prepared     time.Duration // rendering, tokenizing and the KV scope, before the generation (the text turn's log line)
 }
 
 // object is the object every chunk of the reply carries: model.ObjectChatMedia
