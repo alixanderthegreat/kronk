@@ -4,6 +4,8 @@ import (
 	"slices"
 	"strings"
 	"testing"
+
+	"github.com/ardanlabs/kronk/sdk/kronk/model"
 )
 
 func TestKeepOf(t *testing.T) {
@@ -43,5 +45,21 @@ func TestImageParting(t *testing.T) {
 	}
 	if got := imageParting(nil, prompt, 0, 120); got != "" {
 		t.Errorf("the first image turn: %q, want no line", got)
+	}
+}
+
+// TestCacheReadOnly: a request's cache_read_only, as JSON decodes it, as a string, or absent.
+func TestCacheReadOnly(t *testing.T) {
+	for _, tc := range []struct {
+		v    any
+		want bool
+	}{{true, true}, {false, false}, {"true", true}, {"1", true}, {"false", false}, {"nonsense", false}, {nil, false}} {
+		d := model.D{"messages": []model.D{}}
+		if tc.v != nil {
+			d["cache_read_only"] = tc.v
+		}
+		if got := cacheReadOnly(d); got != tc.want {
+			t.Errorf("cache_read_only %#v: %v, want %v", tc.v, got, tc.want)
+		}
 	}
 }
