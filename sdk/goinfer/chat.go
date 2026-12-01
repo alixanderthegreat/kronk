@@ -65,6 +65,7 @@ func (b *Backend) ChatStreaming(ctx context.Context, d model.D) (<-chan model.Ch
 }
 
 func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan model.ChatResponse, error) {
+	began := time.Now()
 	d, hasMedia, err := model.PrepareMediaDocument(d, b.cfg.ChatTemplateKwargs)
 	if err != nil {
 		return nil, err
@@ -121,6 +122,7 @@ func (b *Backend) chat(ctx context.Context, d model.D, streaming bool) (<-chan m
 	if b.session == nil {
 		ctx = decoder.WithKVScope(ctx, b.kvScope(d, ids, req.vl))
 	}
+	req.prepared = time.Since(began)
 
 	ch := make(chan model.ChatResponse, streamBuffer)
 	go b.generate(ctx, req, out, id, ids, ch)
@@ -154,6 +156,7 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 		}
 	}
 
+	asked := time.Now()
 	b.mu.Lock()
 	defer b.mu.Unlock()
 
@@ -250,7 +253,9 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 
 	usage := usageFor(len(prompt), generated, firstToken, time.Since(start))
 	usage.PromptTokensDetails.CachedTokens = gen.PrefillReused
-	if req.vl != nil {
+	if req.vl == nil {
+		fmt.Fprintln(os.Stderr, textTurnLine(len(prompt), req.prepared, start.Sub(asked), gen, firstToken, generated))
+	} else {
 		logImageTurn(len(prompt), len(req.vl.spans), gen, firstToken, generated)
 		if line := imageParting(b.lastImageTurn, prompt, gen.PrefillReused, gen.PrefillMatch); line != "" {
 			fmt.Fprintln(os.Stderr, line)
@@ -473,6 +478,26 @@ func imageParting(prev, prompt []int, reused, match int) string {
 	around := func(ids []int) []int { return ids[max(k-12, 0):min(k+12, len(ids))] }
 	return fmt.Sprintf("goinfer image turn parting: reused %d of %d rows in common with the slot; against the previous image turn (%d rows) this prompt (%d rows) parts at %d; previous %v; this prompt %v",
 		reused, match, len(prev), len(prompt), k, around(prev), around(prompt))
+}
+
+// textTurnLine is one line per text turn, for where the time before its first
+// token goes: kronk's own preparation (rendering, tokenizing, the KV scope),
+// the wait for the model, and the copies goinfer times on the Generation (a
+// host snapshot restored, a recurrent checkpoint restored and saved). What the
+// first token took beyond those is the prefill of the rows not reused and the
+// drafter catching up.
+func textTurnLine(rows int, prepared, waited time.Duration, gen *decoder.Generation, firstToken time.Duration, generated int) string {
+	ms := func(d time.Duration) float64 { return float64(d.Microseconds()) / 1000 }
+	line := fmt.Sprintf("goinfer text turn: %d rows, reused %d (slot held %d rows, %d in common; snapshot %d rows in %.0f ms; checkpoint at %d in %.0f ms; saved %v in %.0f ms); prepared %.0f ms, waited %.0f ms; first token %.2f s, %d tokens",
+		rows, gen.PrefillReused, gen.PrefillSlot, gen.PrefillMatch, gen.KVSnapRestored, ms(gen.KVSnapRestore), gen.CheckpointRestored,
+		ms(gen.CheckpointRestore), gen.CheckpointSaved, ms(gen.CheckpointSave), ms(prepared), ms(waited), firstToken.Seconds(), generated)
+	if gen.CheckpointDeclined != "" {
+		line += "; checkpoint declined: " + gen.CheckpointDeclined
+	}
+	if st := gen.Spec; st != nil {
+		line += fmt.Sprintf("; drafted: %d of %d accepted in %d rounds", st.Accepted, st.Drafted, st.Rounds)
+	}
+	return line
 }
 
 // logImageTurn writes one line per image turn beside goinfer's own on

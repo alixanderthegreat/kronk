@@ -4,8 +4,10 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
+	"github.com/townsendmerino/goinfer/decoder"
 )
 
 func TestKeepOf(t *testing.T) {
@@ -61,5 +63,23 @@ func TestCacheReadOnly(t *testing.T) {
 		if got := cacheReadOnly(d); got != tc.want {
 			t.Errorf("cache_read_only %#v: %v, want %v", tc.v, got, tc.want)
 		}
+	}
+}
+
+// TestTextTurnLine: a text turn's line splits the time before its first token into kronk's preparation, the wait
+// for the model, and the copies goinfer times, beside what it reused.
+func TestTextTurnLine(t *testing.T) {
+	gen := &decoder.Generation{PrefillReused: 17792, PrefillSlot: 17866, PrefillMatch: 17822, KVSnapRestored: 17792,
+		KVSnapRestore: 33 * time.Millisecond, CheckpointSaved: true, CheckpointSave: 4 * time.Millisecond,
+		Spec: &decoder.SpecStats{Accepted: 12, Drafted: 30, Rounds: 10}}
+	got := textTurnLine(18164, 120*time.Millisecond, 0, gen, 2600*time.Millisecond, 40)
+	for _, want := range []string{"18164 rows, reused 17792", "slot held 17866 rows, 17822 in common", "snapshot 17792 rows in 33 ms",
+		"saved true in 4 ms", "prepared 120 ms, waited 0 ms", "first token 2.60 s, 40 tokens", "drafted: 12 of 30 accepted in 10 rounds"} {
+		if !strings.Contains(got, want) {
+			t.Errorf("missing %q in %q", want, got)
+		}
+	}
+	if strings.Contains(got, "declined") {
+		t.Errorf("a checkpoint nobody declined is reported: %q", got)
 	}
 }
