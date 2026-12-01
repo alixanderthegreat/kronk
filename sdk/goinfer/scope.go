@@ -2,6 +2,7 @@ package goinfer
 
 import (
 	"slices"
+	"strconv"
 
 	"github.com/ardanlabs/kronk/sdk/kronk/model"
 	"github.com/townsendmerino/goinfer/decoder"
@@ -28,6 +29,9 @@ const turnProbe = "\x00kronk turn probe\x00"
 //     request that rewrites the last message.
 //   - Boundary: the system-and-tools prefix before the first conversation
 //     message, shared by every conversation with the same instructions.
+//   - ReadOnly: the request's cache_read_only, a client's side request (a
+//     next-message suggestion) that reads the conversation's cache and must
+//     leave it as the next turn expects to find it.
 //
 // A position the renders can't establish is 0, which only costs reuse. On an
 // image turn (vl) each render's image markers become the image blocks the
@@ -38,7 +42,7 @@ func (b *Backend) kvScope(d model.D, ids []int, vl *vlTurn) decoder.KVScope {
 		return decoder.KVScope{}
 	}
 
-	var sc decoder.KVScope
+	sc := decoder.KVScope{ReadOnly: cacheReadOnly(d)}
 
 	next := append(slices.Clone(msgs),
 		model.D{"role": model.RoleAssistant, "content": turnProbe},
@@ -56,6 +60,19 @@ func (b *Backend) kvScope(d model.D, ids []int, vl *vlTurn) decoder.KVScope {
 	}
 
 	return sc
+}
+
+// cacheReadOnly reports the request's cache_read_only, as the llama.cpp
+// backend reads it: true, or a string strconv.ParseBool takes as true.
+func cacheReadOnly(d model.D) bool {
+	switch v := d["cache_read_only"].(type) {
+	case bool:
+		return v
+	case string:
+		b, err := strconv.ParseBool(v)
+		return err == nil && b
+	}
+	return false
 }
 
 // keepOf is Keep for a prompt of ids whose next turn renders as nids: the
