@@ -150,6 +150,7 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	}
 
 	fail := func(err error, u model.Usage) {
+		b.observeFailed(ctx, err, "generate")
 		select {
 		case ch <- model.ChatResponseErr(id, object, modelID, 0, err, u):
 		default:
@@ -216,6 +217,7 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	for tok := range tokens {
 		if generated == 0 {
 			firstToken = time.Since(start)
+			b.observePrefill(ctx, id, len(prompt), firstToken)
 		}
 		generated++
 		if req.vl != nil {
@@ -282,6 +284,10 @@ func (b *Backend) generate(ctx context.Context, req request, out *model.ChatOutp
 	}
 
 	final, err := out.Finish(ctx, b.cfg.Log, finish, req.includeUsage, usage)
+	if err == nil {
+		b.observeDone(ctx, turn{id: id, promptTokens: len(prompt), reused: gen.PrefillReused, outputTokens: generated,
+			tokensPerSecond: usage.TokensPerSecond, waited: start.Sub(asked), ttft: firstToken, total: time.Since(asked)})
+	}
 	if !send(final...) {
 		return
 	}
